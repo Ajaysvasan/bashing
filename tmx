@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tmx - a tmux session manager.
-# Run `tmx help` for the command reference, or see README.md.
+# Run `tmx help` for the command reference, or see scripts_docs/tmx.md.
 #
 # Sections of this file:
 #    1. globals and paths            7. start / make-session (session creation)
