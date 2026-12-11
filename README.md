@@ -59,7 +59,7 @@ Run `tmx help` for an overview, or `tmx help <command>` / `tmx <command> --help`
 |---|---|
 | `tmx start [session] <name> <root_path> [flags]` | Create a session rooted at `<root_path>` and attach to it. If it is already running, attach instead. The word `session` is optional. |
 | `tmx make-session <project_name> <parent_path> [flags]` | Create `<parent_path>/<project_name>` and start a session there. |
-| `tmx list` (alias `ls`) | Table of running sessions: name, root, windows, panes, attached/detached, saved?  Saved-but-stopped sessions are listed below it. |
+| `tmx list` (alias `ls`) | Table of running sessions: name, root, windows, panes, attached/detached, saved? Saved-but-stopped sessions are listed below it. |
 | `tmx attach <name>` | Attach to a session. Inside tmux it uses `switch-client`, so nothing is nested. |
 | `tmx kill <name> [--force]` | Terminate a session (asks first unless `--force`). |
 | `tmx save <name> [--force]` | Save a running session's configuration (asks before overwriting unless `--force`). |
@@ -101,14 +101,27 @@ Used by `start` and `make-session`:
 | Flag | Effect |
 |---|---|
 | `--code <dir>` | Working directory for every pane. Default: `<root_path>`. A relative path is looked up in the current directory first, then in `<root_path>`. |
-| `--editor` | Run the editor (`vim .` by default) in the main pane. |
-| `--dashboard` | Three panes: full-height left, right side split top/bottom. Editor (or a shell) on the left; Claude/Codex fill the right panes, otherwise shells. |
-| `--claude` | Claude Code in its own pane. |
+| `--editor` | Window `editor` running the editor (`vim .` by default). |
+| `--claude` | Window `claude` running Claude Code. |
 | `--claude-resume` | Same, running `claude --resume` (conversation picker). |
-| `--codex` | Codex in its own pane. |
+| `--codex` | Window `codex` running Codex. |
 | `--codex-resume` | Same, running `codex resume` (session picker). |
+| `--dashboard` | Window `dashboard` split into three shells: full-height left, right side split top/bottom. |
 
-Without `--dashboard`, each Claude/Codex flag adds a pane to the right of the main pane.
+Each tool gets its own full-size, unsplit window; only the dashboard window is split. Windows
+are created in the order editor → claude → codex → dashboard, and you land on the first one.
+With no flags you get a single shell window.
+
+```text
+tmx start atlas ~/work/atlas --editor --claude --dashboard
+
+ window 1: editor     window 2: claude     window 3: dashboard
+ ┌──────────────┐     ┌──────────────┐     ┌──────┬───────┐
+ │   vim .      │     │   claude     │     │      │ shell │
+ │              │     │              │     │shell ├───────┤
+ │              │     │              │     │      │ shell │
+ └──────────────┘     └──────────────┘     └──────┴───────┘
+```
 `--claude` cannot be combined with `--claude-resume`, and `--codex` cannot be combined with
 `--codex-resume`.
 

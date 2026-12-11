@@ -172,11 +172,14 @@ ROOT="$T/ws/atlas root"; mkdir -p "$ROOT/src dir" "$ROOT/docs"
 t start session atlas "$ROOT" --code "src dir" --editor --dashboard --claude --codex
 expect "start session atlas with every flag" 0 "Created session 'atlas'"
 check "session atlas exists" exists atlas
-check "dashboard has 3 panes" test "$(tmux list-panes -t "$(sid_of atlas)" | wc -l)" = 3
-check "dashboard: left pane is full height" test "$(tmux list-panes -t "$(sid_of atlas)" -F '#{pane_index} #{pane_top} #{pane_height} #{window_height}' | awk '$1==0 && $2==0 && $3==$4' | wc -l)" = 1
+check "one window per tool, then the dashboard" test "$(tmux list-windows -t "$(sid_of atlas)" -F '#{window_name}' | tr '\n' ' ')" = "editor claude codex dashboard "
+check "tool windows are not split" test "$(tmux list-windows -t "$(sid_of atlas)" -F '#{window_name}=#{window_panes}' | tr '\n' ' ')" = "editor=1 claude=1 codex=1 dashboard=3 "
+check "dashboard: left pane is full height" test "$(tmux list-panes -t "$(sid_of atlas):dashboard" -F '#{pane_left} #{pane_top} #{pane_height} #{window_height}' | awk '$1==0 && $2==0 && $3==$4' | wc -l)" = 1
+check "dashboard: right side split into top and bottom" test "$(tmux list-panes -t "$(sid_of atlas):dashboard" -F '#{pane_left}' | awk '$1>0' | wc -l)" = 2
+check "session opens on the first (editor) window" test "$(tmux display -p -t "$(sid_of atlas)" '#{window_name}')" = editor
 check "panes start in the --code dir (with spaces)" test "$(tmux list-panes -t "$(sid_of atlas)" -F '#{pane_current_path}' | sort -u)" = "$ROOT/src dir"
-wait_for 5 bash -c '[[ "$(tmux list-panes -s -t "$1" -F "#{pane_current_command}" | sort | tr "\n" " ")" == "claude codex fakevim " ]]' _ "$(sid_of atlas)"
-check "editor, claude and codex are running" test "$(tmux list-panes -s -t "$(sid_of atlas)" -F '#{pane_current_command}' | sort | tr '\n' ' ')" = "claude codex fakevim "
+wait_for 5 bash -c '[[ "$(tmux list-windows -t "$1" -F "#{window_name}=#{pane_current_command}" | tr "\n" " ")" == "editor=fakevim claude=claude codex=codex dashboard=bash " ]]' _ "$(sid_of atlas)"
+check "editor, claude and codex run in their windows" test "$(tmux list-windows -t "$(sid_of atlas)" -F '#{window_name}=#{pane_current_command}' | tr '\n' ' ')" = "editor=fakevim claude=claude codex=codex dashboard=bash "
 check "history recorded the start command" test "$(hist_lines)" = 1
 check "history keeps the command as typed (with 'session')" test "$(tail -n1 "$STATE/history.jsonl" | jq -r '.argv[0:2] | join(" ")')" = "start session"
 check "history replay form has absolute --code path" test "$(tail -n1 "$STATE/history.jsonl" | jq -r '.replay[4]')" = "$ROOT/src dir"
@@ -185,8 +188,11 @@ N="$(n_sessions)"
 t start atlas "$ROOT";                     expect "starting a running session does not duplicate it" 0 "already running"
 check "no extra session was created" test "$(n_sessions)" = "$N"
 
-t start forge "$T/ws/plain" --claude;      expect "start forge (claude pane, no dashboard)" 0 "Created session 'forge'"
-check "forge has a shell pane and a claude pane" test "$(tmux list-panes -t "$(sid_of forge)" | wc -l)" = 2
+t start forge "$T/ws/plain" --claude;      expect "start forge --claude" 0 "Created session 'forge'"
+check "forge is a single unsplit claude window" test "$(tmux list-panes -s -t "$(sid_of forge)" -F '#{window_name}' | tr '\n' ' ')" = "claude "
+t start bare "$T/ws/plain";                expect "start with no flags" 0 "Created session 'bare'"
+check "no flags: one shell window, one pane" test "$(tmux list-panes -s -t "$(sid_of bare)" | wc -l)" = 1
+t kill bare --force
 PATH=/usr/bin:/bin t start noclaude "$T/ws/plain" --claude
 expect "start with a missing claude binary fails clearly" 1 "'claude' is required"
 check "no session was created for it" not_exists noclaude
@@ -204,15 +210,15 @@ check "no directory created for invalid flags" test ! -e "$T/ws/bad"
 section "list"
 t list;                                    expect "list shows sessions" 0 "NAME"
 check "list has the root column" bash -c '[[ "$1" == *"atlas root"* ]]' _ "$OUT"
-check "list shows atlas with 1 window and 3 panes" bash -c 'grep -E "^atlas .* 1 +3 +detached +no$" <<<"$1" >/dev/null' _ "$OUT"
+check "list shows atlas with 4 windows and 6 panes" bash -c 'grep -E "^atlas .* 4 +6 +detached +no$" <<<"$1" >/dev/null' _ "$OUT"
 
 section "history"
 t history;                                 expect "history lists entries" 0 "WHEN"
 check "newest entry is first (index 1 = make-session)" bash -c 'grep -E "^ *1 .*make-session newproj" <<<"$1" >/dev/null' _ "$OUT"
 t history 1;                               expect "history 1 shows only one entry" 0 "make-session"
 check "history 1 hides older entries" bash -c '[[ "$1" != *"start session atlas"* ]]' _ "$OUT"
-t history 99;                              expect "history N larger than history" 0 "only 4 entries recorded"
-check "viewing history is not recorded" test "$(hist_lines)" = 4
+t history 99;                              expect "history N larger than history" 0 "only 5 entries recorded"
+check "viewing history is not recorded" test "$(hist_lines)" = 5
 
 section "save"
 SID="$(sid_of atlas)"
@@ -225,20 +231,20 @@ type_in "$P1" "htop 99999"; type_in "$P2" "mysrv 77777"
 tmux select-window -t "$W2"; tmux select-pane -t "$P1"
 wait_for 5 bash -c '[[ "$(tmux display -p -t "$1" "#{pane_current_command}")" == htop && "$(tmux display -p -t "$2" "#{pane_current_command}")" == mysrv ]]' _ "$P1" "$P2"
 CLAUDE_ID="$(jq -r .sessionId "$CLAUDE_CONFIG_DIR"/sessions/*.json | head -n1)"
-t save atlas;                              expect "save atlas" 0 "Saved 'atlas' (2 windows, 6 panes)"
+t save atlas;                              expect "save atlas" 0 "Saved 'atlas' (5 windows, 9 panes)"
 check "save notes the program it will not relaunch" bash -c '[[ "$1" == *"mysrv"* ]]' _ "$OUT"
 F="$STATE/sessions/atlas.json"
 check "saved file exists and is private (600)" test "$(stat -c %a "$F")" = 600
-check "saved: name, root, 2 windows" jq -e --arg r "$ROOT" '.name == "atlas" and .root == $r and (.windows | length) == 2' "$F" >/dev/null
+check "saved: name, root, 5 windows" jq -e --arg r "$ROOT" '.name == "atlas" and .root == $r and (.windows | length) == 5' "$F" >/dev/null
 check "saved: original creation command" jq -e '.creation_command.argv[0:3] == ["start","session","atlas"]' "$F" >/dev/null
-check "saved: window name 'logs' is fixed (not auto)" jq -e '.windows[1].name == "logs" and .windows[1].auto_name == false' "$F" >/dev/null
+check "saved: window name 'logs' is fixed (not auto)" jq -e '(.windows[] | select(.name == "logs")).auto_name == false' "$F" >/dev/null
 check "saved: layouts and pane geometry" jq -e 'all(.windows[]; (.layout | length) > 0) and all(.windows[].panes[]; .width > 0 and .height > 0)' "$F" >/dev/null
 check "saved: editor pane" jq -e '.features.editor and .windows[0].panes[0].launch == {kind: "editor", command: "fakevim ."}' "$F" >/dev/null
 check "saved: claude conversation id" jq -e --arg id "$CLAUDE_ID" '.features.claude == [{mode: "fresh", conversation_id: $id}]' "$F" >/dev/null
 check "saved: codex conversation id (from its open rollout file)" jq -e '.features.codex[0].conversation_id | test("^[0-9a-f-]{36}$")' "$F" >/dev/null
-check "saved: manually started htop with its arguments" jq -e '[.windows[1].panes[].launch | select(. != null)] == [{kind: "command", argv: ["htop", "99999"]}]' "$F" >/dev/null
-check "saved: unknown program is not relaunched" jq -e '[.windows[1].panes[] | select(.running == "mysrv") | .launch] == [null]' "$F" >/dev/null
-check "saved: selected window and pane" jq -e '.selected.window_index == .windows[1].index and .selected.pane_index == ([.windows[1].panes[] | select(.current_command == "htop") | .index][0])' "$F" >/dev/null
+check "saved: manually started htop with its arguments" jq -e '[(.windows[] | select(.name == "logs")).panes[].launch | select(. != null)] == [{kind: "command", argv: ["htop", "99999"]}]' "$F" >/dev/null
+check "saved: unknown program is not relaunched" jq -e '[(.windows[] | select(.name == "logs")).panes[] | select(.running == "mysrv") | .launch] == [null]' "$F" >/dev/null
+check "saved: selected window and pane" jq -e '.selected.window_index == (.windows[] | select(.name == "logs")).index and .selected.pane_index == ([(.windows[] | select(.name == "logs")).panes[] | select(.current_command == "htop") | .index][0])' "$F" >/dev/null
 check "saved: timestamps" jq -e '(.created_at | length) > 0 and (.modified_at | length) > 0' "$F" >/dev/null
 CREATED="$(jq -r .created_at "$F")"; BEFORE="$(cat "$F")"
 
@@ -248,7 +254,7 @@ sleep 1
 t_in "y" save atlas;                       expect "answering 'y' overwrites" 0 "Saved 'atlas'"
 check "created_at kept, modified_at updated" jq -e --arg c "$CREATED" '.created_at == $c and .modified_at != $c' "$F" >/dev/null
 t save atlas --force;                      expect "save --force skips the question" 0 "Saved 'atlas'"
-check "saving is not recorded in history" test "$(hist_lines)" = 4
+check "saving is not recorded in history" test "$(hist_lines)" = 5
 t list;                                    check "list shows atlas as saved" bash -c 'grep -E "^atlas .*yes$" <<<"$1" >/dev/null' _ "$OUT"
 
 section "kill"
@@ -265,9 +271,9 @@ t list;                                    expect "list mentions saved, stopped 
 
 section "restore"
 : > "$LOG"
-t restore atlas --detach;                  expect "restore atlas --detach" 0 "Restored 'atlas' (2 windows, 6 panes)"
+t restore atlas --detach;                  expect "restore atlas --detach" 0 "Restored 'atlas' (5 windows, 9 panes)"
 SID="$(sid_of atlas)"
-check "2 windows" test "$(tmux list-windows -t "$SID" | wc -l)" = 2
+check "5 windows, named as saved" test "$(tmux list-windows -t "$SID" -F '#{window_name}' | tr '\n' ' ')" = "editor claude codex dashboard logs "
 check "window 'logs' restored by name" bash -c 'tmux list-windows -t "$1" -F "#{window_name}" | grep -qx logs' _ "$SID"
 check "pane directories restored" test "$(tmux list-panes -s -t "$SID" -F '#{pane_current_path}' | tr '\n' '|')" = "$(jq -r '[.windows[].panes[].cwd] | join("|")' "$F")|"
 check "pane geometry restored exactly" test "$(tmux list-panes -s -t "$SID" -F '#{pane_left},#{pane_top},#{pane_width},#{pane_height}' | tr '\n' ' ')" = "$(jq -r '[.windows[].panes[] | "\(.left),\(.top),\(.width),\(.height)"] | join(" ")' "$F") "
@@ -296,11 +302,11 @@ t restore shape;                           expect "invalid structure is reported
 jq '.name = "other"' "$F" > "$SDIR/renamed.json"
 t restore renamed;                         expect "name mismatch inside the file is rejected" 1 "unexpected structure"
 
-jq '.name = "badlayout" | .windows[1].layout = "garbage"' "$F" > "$SDIR/badlayout.json"
+jq '.name = "badlayout" | (.windows[] | select(.name == "logs")).layout = "garbage"' "$F" > "$SDIR/badlayout.json"
 t restore badlayout --detach;              expect "invalid layout falls back to tiled" 0 "using a tiled layout"
-check "badlayout still has 6 panes" test "$(tmux list-panes -s -t "$(sid_of badlayout)" | wc -l)" = 6
+check "badlayout still has 9 panes" test "$(tmux list-panes -s -t "$(sid_of badlayout)" | wc -l)" = 9
 
-jq --arg gone "$T/ws/vanished" '.name = "gonedir" | .windows[1].panes[0].cwd = $gone' "$F" > "$SDIR/gonedir.json"
+jq --arg gone "$T/ws/vanished" '.name = "gonedir" | (.windows[] | select(.name == "logs")).panes[0].cwd = $gone' "$F" > "$SDIR/gonedir.json"
 t restore gonedir --detach;                expect "missing pane directory falls back to root" 0 "no longer exists"
 jq --arg gone "$T/ws/vanished" '.name = "goneroot" | .root = $gone' "$F" > "$SDIR/goneroot.json"
 t restore goneroot;                        expect "missing project root is an error" 1 "no longer exists"

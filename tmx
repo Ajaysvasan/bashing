@@ -510,10 +510,23 @@ cmd_start() {
 # If anything fails after the session exists, the half-built session is removed.
 build_start_session() {
   local name="$1" root="$2" workdir="$3"; shift 3
-  local out sid main
-  out="$(tmux new-session -d -s "$name" -c "$workdir" -P -F '#{session_id} #{pane_id}')" \
+
+  # One unsplit window per tool, then the dashboard window. No flags: a single shell window.
+  local -a w_name=() w_role=() w_mode=() w_cmd=()
+  local i
+  if (( OPT_EDITOR )); then w_name+=(editor); w_role+=(editor); w_mode+=(""); w_cmd+=("$EDITOR_CMD ."); fi
+  for i in "${!AI_CMD[@]}"; do
+    w_name+=("${AI_ROLE[i]}"); w_role+=("${AI_ROLE[i]}"); w_mode+=("${AI_MODE[i]}"); w_cmd+=("${AI_CMD[i]}")
+  done
+  if (( OPT_DASH )); then w_name+=(dashboard); w_role+=(""); w_mode+=(""); w_cmd+=(""); fi
+
+  local -a name_args=()
+  (( ${#w_name[@]} )) && name_args=(-n "${w_name[0]}")
+  local out sid wid pane first_wid
+  out="$(tmux new-session -d -s "$name" "${name_args[@]}" -c "$workdir" -P -F '#{session_id} #{window_id} #{pane_id}')" \
     || die "tmux could not create session '$name'."
-  read -r sid main <<<"$out"
+  read -r sid wid pane <<<"$out"
+  first_wid="$wid"
 
   abort_start() { tmux kill-session -t "$sid" 2>/dev/null || true; die "Could not build session '$name': $1"; }
 
@@ -521,35 +534,23 @@ build_start_session() {
   if have jq; then argv_json="$(json_array "${ORIG_ARGV[@]}")"; replay_json="$(json_array "$@")"; fi
   tag_session "$sid" "$root" "$EDITOR_CMD" "$argv_json" "$replay_json" || abort_start "tagging the session failed"
 
-  if (( OPT_EDITOR )); then
-    tag_pane "$main" editor "" "$EDITOR_CMD ." || abort_start "tagging the editor pane failed"
-    type_in_pane "$main" "$EDITOR_CMD ."      || abort_start "launching the editor failed"
-  fi
-
-  local -a slots=()
-  if (( OPT_DASH )); then
-    # Dashboard: full-height left pane, right side split into top and bottom.
-    local right_top right_bottom
-    right_top="$(split_pane "$main" -h "$workdir")"         || abort_start "splitting the window failed"
-    right_bottom="$(split_pane "$right_top" -v "$workdir")" || abort_start "splitting the window failed"
-    slots=("$right_top" "$right_bottom")
-  else
-    # Without --dashboard every AI tool gets its own new pane to the right.
-    local prev="" pane i
-    for i in "${!AI_CMD[@]}"; do
-      if (( i == 0 )); then pane="$(split_pane "$main" -h "$workdir")" || abort_start "splitting the window failed"
-      else                  pane="$(split_pane "$prev" -v "$workdir")" || abort_start "splitting the window failed"
-      fi
-      slots+=("$pane"); prev="$pane"
-    done
-  fi
-
-  local i
-  for i in "${!AI_CMD[@]}"; do
-    tag_pane "${slots[i]}" "${AI_ROLE[i]}" "${AI_MODE[i]}" "${AI_CMD[i]}" || abort_start "tagging a pane failed"
-    type_in_pane "${slots[i]}" "${AI_CMD[i]}" || abort_start "launching ${AI_ROLE[i]} failed"
+  local right_top
+  for i in "${!w_name[@]}"; do
+    if (( i > 0 )); then
+      out="$(tmux new-window -d -t "$sid:" -n "${w_name[i]}" -c "$workdir" -P -F '#{window_id} #{pane_id}')" \
+        || abort_start "creating the '${w_name[i]}' window failed"
+      read -r wid pane <<<"$out"
+    fi
+    if [[ -z "${w_role[i]}" ]]; then
+      # Dashboard: a full-height pane on the left, the right side split into top and bottom.
+      right_top="$(split_pane "$pane" -h "$workdir")"      || abort_start "splitting the dashboard failed"
+      split_pane "$right_top" -v "$workdir" >/dev/null     || abort_start "splitting the dashboard failed"
+    else
+      tag_pane "$pane" "${w_role[i]}" "${w_mode[i]}" "${w_cmd[i]}" || abort_start "tagging the ${w_name[i]} window failed"
+      type_in_pane "$pane" "${w_cmd[i]}"                           || abort_start "launching ${w_name[i]} failed"
+    fi
   done
-  tmux select-pane -t "$main" || true
+  tmux select-window -t "$first_wid" || true
 }
 
 cmd_make_session() {
@@ -1235,14 +1236,15 @@ help_flags() {
 Session flags (start, make-session):
   --code <dir>      Working directory for every pane. Default: <root_path>.
                     A relative path is looked up in the current directory, then in <root_path>.
-  --editor          Open the editor ("$EDITOR_CMD .") in the main pane.
-  --dashboard       Three panes: a full-height pane on the left, the right side split top/bottom.
-                    Editor (or a shell) on the left; Claude/Codex fill the right panes, else shells.
-  --claude          Open Claude Code in its own pane.
+  --editor          Window "editor" running the editor ("$EDITOR_CMD .").
+  --claude          Window "claude" running Claude Code.
   --claude-resume   Same, but runs 'claude --resume' (conversation picker).
-  --codex           Open Codex in its own pane.
+  --codex           Window "codex" running Codex.
   --codex-resume    Same, but runs 'codex resume' (session picker).
-  Without --dashboard each Claude/Codex flag adds a pane to the right of the main pane.
+  --dashboard       Window "dashboard" split into three shells: a full-height pane on the
+                    left, the right side split top/bottom.
+  Each tool gets its own full-size window; only the dashboard is split. Windows are created
+  in the order editor, claude, codex, dashboard, and you land on the first. No flags: one shell.
   --claude and --claude-resume cannot be combined; neither can --codex and --codex-resume.
 EOF
 }
