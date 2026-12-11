@@ -1,165 +1,472 @@
 #!/usr/bin/env bash
-# tmx - a small tmux sessionizer
+# tmx - a tmux session manager.
+# Run `tmx help` for the command reference, or see README.md.
 #
-#   tmx start [session] <name> <root> [--code <dir>] [--editor] [--dashboard]
-#                                     [--claude | --claude-resume]
-#                                     [--codex  | --codex-resume]
-#   tmx make-session <project_name> <parent_path> [same flags as start]
-#   tmx last            re-run the last start command
-#   tmx last~N          re-run the last N start commands (oldest first)
-#   tmx history         show recorded start commands
-#   tmx ls              list running tmux sessions
-#   tmx browser [brave|brave-browser|chrome] [url...]
+# Sections of this file:
+#    1. globals and paths            7. start / make-session (session creation)
+#    2. output helpers               8. list / attach / kill (session management)
+#    3. dependencies                 9. save (capturing a session)
+#    4. persistence (files, locks)  10. restore (rebuilding a session)
+#    5. tmux helpers (layout, launch) 11. browser
+#    6. history                     12. help and command dispatch
 
 set -euo pipefail
+shopt -s nullglob
 
-PROG="tmx"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tmx"
-HISTORY_FILE="$STATE_DIR/history"
-HISTORY_MAX=500
+# ============================================================== 1. globals ===
+
+readonly PROG="tmx"
+readonly TMX_VERSION="2.0.0"
+readonly SCHEMA_VERSION=1
+readonly EXIT_FAIL=1 EXIT_USAGE=2
+readonly SEP=$'\x1f'   # field separator for tmux format output
+
+xdg_base() { # xdg_base <VAR> <default>: the XDG dir if set to an absolute path, else the default
+  local value="${!1:-}"
+  if [[ "$value" == /* ]]; then printf '%s' "$value"; else printf '%s' "$2"; fi
+}
+
+CONFIG_DIR="$(xdg_base XDG_CONFIG_HOME "$HOME/.config")/tmx"
+STATE_DIR="$(xdg_base XDG_STATE_HOME "$HOME/.local/state")/tmx"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+HISTORY_FILE="$STATE_DIR/history.jsonl"
+SESSIONS_DIR="$STATE_DIR/sessions"
+LOCK_FILE="$STATE_DIR/.lock"
+
+DEFAULT_RESTORABLE=(vim nvim vi nano emacs hx micro claude codex htop btop top lazygit tig less man)
+CFG_EDITOR="vim"
+CFG_BROWSER="brave"
+CFG_HISTORY_LIMIT=1000
+CFG_RESTORABLE=("${DEFAULT_RESTORABLE[@]}")
 EDITOR_CMD="${TMX_EDITOR:-vim}"
+ORIG_ARGV=()
 
-# ---------------------------------------------------------------- helpers ---
+# jq helpers shared by several commands.
+#   q: shell-quote a string only when it needs it (display, and typing commands into panes)
+#   s: null-safe tostring
+read -r -d '' JQ_DEFS <<'JQ' || true
+def q: if test("^[A-Za-z0-9_./:=@%+,-]+$") then . else "'" + gsub("'"; "'\\''") + "'" end;
+def s: if . == null then "" else tostring end;
+JQ
+
+UUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+# ======================================================= 2. output helpers ===
 
 if [[ -t 2 ]]; then
-  C_RED=$'\e[1;31m' C_YEL=$'\e[1;33m' C_GRN=$'\e[1;32m' C_DIM=$'\e[2m' C_OFF=$'\e[0m'
+  C_RED=$'\e[1;31m' C_YEL=$'\e[1;33m' C_GRN=$'\e[1;32m' C_DIM=$'\e[2m' C_BLD=$'\e[1m' C_OFF=$'\e[0m'
 else
-  C_RED="" C_YEL="" C_GRN="" C_DIM="" C_OFF=""
+  C_RED="" C_YEL="" C_GRN="" C_DIM="" C_BLD="" C_OFF=""
 fi
+if [[ -t 1 ]]; then O_BLD=$'\e[1m' O_DIM=$'\e[2m' O_OFF=$'\e[0m'; else O_BLD="" O_DIM="" O_OFF=""; fi
 
-die()  { printf '%s%s: error:%s %s\n' "$C_RED" "$PROG" "$C_OFF" "$1" >&2; shift || true
-         for hint in "$@"; do printf '  %s%s%s\n' "$C_DIM" "$hint" "$C_OFF" >&2; done
-         exit 1; }
+# die <message> [hint...]: print an error with optional hints and exit (code: $DIE_CODE or 1)
+die() {
+  local code="${DIE_CODE:-$EXIT_FAIL}" hint
+  printf '%s%s: error:%s %s\n' "$C_RED" "$PROG" "$C_OFF" "$1" >&2
+  shift
+  for hint in "$@"; do printf '  %s%s%s\n' "$C_DIM" "$hint" "$C_OFF" >&2; done
+  exit "$code"
+}
+usage_error() { DIE_CODE=$EXIT_USAGE die "$@"; }
 warn() { printf '%s%s: warning:%s %s\n' "$C_YEL" "$PROG" "$C_OFF" "$*" >&2; }
 info() { printf '%s%s:%s %s\n' "$C_GRN" "$PROG" "$C_OFF" "$*" >&2; }
 
-require() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not installed or not in PATH." "${@:2}"; }
+# confirm <question>: true only on an explicit "y"/"yes". Reads stdin, so answers can be piped.
+confirm() {
+  local answer=""
+  printf '%s [y/N] ' "$1" >&2
+  read -r answer || answer=""
+  [[ -t 0 ]] || printf '\n' >&2
+  [[ "$answer" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]
+}
 
-usage() {
-  cat <<EOF
-Usage:
-  $PROG start [session] <name> <root_path> [options]
-  $PROG make-session <project_name> <parent_path> [options]
-  $PROG last | last~N
-  $PROG history
-  $PROG ls
-  $PROG browser [brave|brave-browser|chrome] [url...]
+# sh_quote <string>: quote for display/copy-paste only when needed
+sh_quote() {
+  if [[ "$1" =~ ^[A-Za-z0-9_./:=@%+,-]+$ ]]; then printf '%s' "$1"
+  else printf "'%s'" "${1//\'/\'\\\'\'}"
+  fi
+}
 
-Options for start / make-session:
-  --code <dir>      working directory for the panes (default: <root_path>)
-                    relative paths are resolved from the current dir, then from <root_path>
-  --editor          open $EDITOR_CMD in the main pane
-  --dashboard       3 panes: full-height left, right side split top/bottom
-  --claude          open Claude Code in its own pane
-  --claude-resume   same, but runs 'claude --resume'
-  --codex           open Codex in its own pane
-  --codex-resume    same, but runs 'codex resume'
+tilde() { # shorten $HOME to ~ for display
+  if [[ "$1" == "$HOME" || "$1" == "$HOME"/* ]]; then printf '~%s' "${1#"$HOME"}"; else printf '%s' "$1"; fi
+}
 
-make-session creates <parent_path>/<project_name> and starts a session for it.
-It fails if that directory or a tmux session with that name already exists.
+# ========================================================= 3. dependencies ===
 
-History is stored in $HISTORY_FILE
+have() { command -v "$1" >/dev/null 2>&1; }
+require() { have "$1" || die "'$1' is required but was not found in PATH." "${@:2}"; }
+require_tmux() { require tmux "Install it with: sudo dnf install tmux"; }
+require_jq()   { require jq   "Install it with: sudo dnf install jq"; }
+
+# ========================================================== 4. persistence ===
+
+storage_init() {
+  local dir file
+  for dir in "$CONFIG_DIR" "$STATE_DIR" "$SESSIONS_DIR"; do
+    [[ -d "$dir" ]] || mkdir -p -- "$dir" || die "Could not create directory $dir"
+  done
+  chmod 700 -- "$CONFIG_DIR" "$STATE_DIR" "$SESSIONS_DIR" 2>/dev/null || true
+  for file in "$HISTORY_FILE" "$LOCK_FILE"; do
+    [[ -e "$file" ]] || ( umask 077 && : >> "$file" ) || die "Could not create $file"
+  done
+  chmod 600 -- "$HISTORY_FILE" "$LOCK_FILE" 2>/dev/null || true
+  [[ -e "$CONFIG_FILE" ]] || write_default_config
+}
+
+write_default_config() {
+  local list="" c
+  for c in "${DEFAULT_RESTORABLE[@]}"; do list+="${list:+, }\"$c\""; done
+  atomic_write "$CONFIG_FILE" <<EOF
+{
+  "editor": "vim",
+  "default_browser": "brave",
+  "history_limit": 1000,
+  "restorable_commands": [$list]
+}
 EOF
 }
 
-# Absolute path of an existing directory.
-abs_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
-
-validate_session_name() {
-  local name="$1"
-  [[ -n "$name" ]] || die "Session name cannot be empty."
-  if [[ "$name" == *[.:]* ]]; then
-    die "Invalid session name '$name': tmux does not allow '.' or ':' in session names." \
-        "Try: ${name//[.:]/-}"
-  fi
-  [[ "$name" != -* ]] || die "Invalid session name '$name': it must not start with '-'."
-}
-
-session_exists() { tmux has-session -t "=$1" 2>/dev/null; }
-
-attach_to() {
-  if [[ -n "${TMUX:-}" ]]; then
-    tmux switch-client -t "=$1"
+load_config() {
+  [[ -s "$CONFIG_FILE" ]] && have jq || { EDITOR_CMD="${TMX_EDITOR:-$CFG_EDITOR}"; return 0; }
+  if ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then
+    warn "Config file $CONFIG_FILE is not a valid JSON object; using defaults."
   else
-    tmux attach-session -t "=$1"
+    local -a v=()
+    mapfile -d '' -t v < <(jq -j '
+      (.restorable_commands | type == "array") as $has
+      | [(.editor // "vim"), (.default_browser // "brave"), (.history_limit // 1000), (if $has then "1" else "0" end)]
+        + (if $has then .restorable_commands else [] end)
+      | .[] | (tostring, "\u0000")' "$CONFIG_FILE")
+    if (( ${#v[@]} >= 4 )); then
+      CFG_EDITOR="${v[0]}" CFG_BROWSER="${v[1]}"
+      if [[ "${v[2]}" =~ ^[1-9][0-9]*$ ]]; then CFG_HISTORY_LIMIT="${v[2]}"
+      else warn "Ignoring invalid history_limit '${v[2]}' in $CONFIG_FILE."
+      fi
+      [[ "${v[3]}" == 1 ]] && CFG_RESTORABLE=("${v[@]:4}")
+    fi
+  fi
+  EDITOR_CMD="${TMX_EDITOR:-$CFG_EDITOR}"
+  return 0
+}
+
+# atomic_write <dest>: write stdin to <dest> through a private temp file + rename
+atomic_write() {
+  local dest="$1" tmp
+  tmp="$(mktemp -- "$(dirname -- "$dest")/.tmx.XXXXXX")" || die "Could not create a temporary file next to $dest"
+  if ! cat > "$tmp" || ! chmod 600 -- "$tmp" || ! sync -- "$tmp" 2>/dev/null || ! mv -f -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    die "Could not write $dest"
   fi
 }
 
-record_history() {
-  local line="" arg
-  for arg in "$@"; do line+="$(printf '%q' "$arg") "; done
-  line="${line% }"
-  mkdir -p "$STATE_DIR"
-  touch "$HISTORY_FILE"
-  # Skip consecutive duplicates.
-  if [[ "$(tail -n 1 "$HISTORY_FILE" 2>/dev/null)" != "$line" ]]; then
-    printf '%s\n' "$line" >> "$HISTORY_FILE"
+# with_lock <command...>: run a command while holding the exclusive tmx state lock
+with_lock() {
+  require flock "flock is part of util-linux: sudo dnf install util-linux"
+  local fd rc=0
+  exec {fd}>>"$LOCK_FILE"
+  if ! flock -w 15 "$fd"; then
+    exec {fd}>&-
+    die "Timed out waiting for the tmx state lock ($LOCK_FILE)." "Another tmx command may be stuck; try again."
   fi
-  # Trim.
-  if (( $(wc -l < "$HISTORY_FILE") > HISTORY_MAX )); then
-    local tmp; tmp="$(mktemp "$STATE_DIR/history.XXXXXX")"
-    tail -n "$HISTORY_MAX" "$HISTORY_FILE" > "$tmp" && mv -- "$tmp" "$HISTORY_FILE"
+  "$@" || rc=$?
+  exec {fd}>&-
+  return "$rc"
+}
+
+# session_file <name>: path of the saved configuration. Every byte outside [A-Za-z0-9_-] is
+# %-encoded, so a name can never escape the sessions directory or collide with another name.
+session_file() {
+  local LC_ALL=C name="$1" out="" c i
+  for (( i = 0; i < ${#name}; i++ )); do
+    c="${name:i:1}"
+    if [[ "$c" == [A-Za-z0-9_-] ]]; then out+="$c"; else printf -v c '%%%02X' "'$c"; out+="$c"; fi
+  done
+  printf '%s/%s.json' "$SESSIONS_DIR" "$out"
+}
+
+# json_array <args...>: a JSON array of the arguments, exact bytes preserved
+json_array() {
+  (( $# )) || { printf '[]'; return 0; }
+  printf '%s\0' "$@" | jq -Rsc 'split("\u0000") | .[:-1]'
+}
+
+# ============================================================ 5. tmux helpers ===
+
+check_name() { # basic validation for any session-name argument
+  [[ -n "$1" ]] || usage_error "Session name cannot be empty."
+  [[ "$1" != *[[:cntrl:]]* ]] || usage_error "Session name must not contain control characters."
+  (( ${#1} <= 100 )) || usage_error "Session name is too long (at most 100 characters)."
+}
+
+validate_new_session_name() { # stricter rules for names tmx creates
+  check_name "$1"
+  if [[ "$1" == *[.:]* ]]; then
+    usage_error "Invalid session name '$1': tmux does not allow '.' or ':' in session names." "Try: ${1//[.:]/-}"
+  fi
+  [[ "$1" != -* ]] || usage_error "Invalid session name '$1': it must not start with '-'."
+}
+
+# session_id_of <name>: print the tmux session id ($N) of the session with exactly this name.
+# Ids are used everywhere afterwards, so tmux's prefix/pattern matching never picks another session.
+session_id_of() {
+  local id name
+  while IFS="$SEP" read -r id name; do
+    if [[ "$name" == "$1" ]]; then printf '%s' "$id"; return 0; fi
+  done < <(tmux list-sessions -F "#{session_id}${SEP}#{session_name}" 2>/dev/null || true)
+  return 1
+}
+
+session_counts() { # session_counts <sid>: prints "<windows> <panes>"
+  local w p
+  w="$(tmux display-message -p -t "$1" '#{session_windows}')"
+  p="$(tmux list-panes -s -t "$1" -F x | wc -l)"
+  printf '%s %s' "$w" "$p"
+}
+
+plural() { # plural <count> <singular> [plural]
+  if [[ "$1" == 1 ]]; then printf '%s %s' "$1" "$2"; else printf '%s %s' "$1" "${3:-${2}s}"; fi
+}
+
+# attach_session <name>: attach from outside tmux, switch-client from inside (never nests)
+attach_session() {
+  local sid
+  sid="$(session_id_of "$1")" || die "No running session named '$1'." "See running sessions with: $PROG list"
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "$sid" || die "Could not switch to session '$1'."
+  else
+    [[ -t 0 && -t 1 ]] || die "Cannot attach to '$1': this is not an interactive terminal." \
+                              "Run the command from a terminal, or attach later with: $PROG attach $(sh_quote "$1")"
+    tmux attach-session -t "$sid"
   fi
 }
 
-# Run a command in a pane, through the pane's interactive shell so aliases
-# (e.g. vim -> nvim) apply and the shell stays open after the program exits.
-run_in_pane() { tmux send-keys -t "$1" "$2" Enter; }
-
-split_pane() { # split_pane <target> <-h|-v> <dir>  -> prints new pane id
-  tmux split-window "$2" -t "$1" -c "$3" -P -F '#{pane_id}'
+# type_in_pane <pane_id> <command>: type a command into the pane's own shell, so shell aliases
+# (e.g. vim -> nvim) apply and the shell stays open when the program exits.
+type_in_pane() {
+  tmux send-keys -t "$1" -l -- "$2" && tmux send-keys -t "$1" Enter
 }
 
-# ------------------------------------------------------------------ start ---
+split_pane() { # split_pane <target_pane> <-h|-v> <dir>: prints the new pane id
+  tmux split-window "$2" -d -t "$1" -c "$3" -P -F '#{pane_id}'
+}
 
-# Parses start options. Sets globals: OPT_CODE OPT_EDITOR OPT_DASH AI_CMDS[] AI_FLAGS[]
+# tag_pane <pane_id> <role> <mode> <launch>: remember what tmx launched in a pane (read by save)
+tag_pane() {
+  tmux set-option -p -t "$1" @tmx_role "$2" &&
+  tmux set-option -p -t "$1" @tmx_mode "$3" &&
+  tmux set-option -p -t "$1" @tmx_launch "$4"
+}
+
+# tag_session <sid> <root> <editor> <argv_json> <replay_json>
+tag_session() {
+  tmux set-option -t "$1" @tmx_root "$2" &&
+  tmux set-option -t "$1" @tmx_editor "$3" &&
+  tmux set-option -t "$1" @tmx_argv "$4" &&
+  tmux set-option -t "$1" @tmx_replay "$5"
+}
+
+# ================================================================ 6. history ===
+# One JSON object per line in history.jsonl:
+#   {"v":1,"ts":"<ISO-8601>","cwd":"...","argv":[as typed],"replay":[normalised, absolute paths]}
+# Commands are replayed from the "replay" array, never through eval.
+
+history_append_locked() { # runs under with_lock
+  local entry="$1" last count
+  last="$(tail -n 1 -- "$HISTORY_FILE" 2>/dev/null || true)"
+  if [[ -n "$last" ]] && jq -en --argjson a "$entry" --arg b "$last" \
+       '($b | fromjson? // {}) | .replay == $a.replay' >/dev/null 2>&1; then
+    return 0  # same command as the previous entry
+  fi
+  printf '%s\n' "$entry" >> "$HISTORY_FILE" || { warn "Could not write to $HISTORY_FILE."; return 0; }
+  count="$(wc -l < "$HISTORY_FILE")"
+  if (( count > CFG_HISTORY_LIMIT )); then
+    tail -n "$CFG_HISTORY_LIMIT" -- "$HISTORY_FILE" | atomic_write "$HISTORY_FILE"
+  fi
+  return 0
+}
+
+# history_record <replay argv...>: save ORIG_ARGV with its normalised replay form
+history_record() {
+  [[ "${TMX_NO_RECORD:-0}" == 1 ]] && return 0
+  if ! have jq; then warn "jq is not installed, so this command was not saved to history."; return 0; fi
+  local entry
+  entry="$(jq -cn --arg ts "$(date -Iseconds)" --arg cwd "$PWD" \
+             --argjson argv "$(json_array "${ORIG_ARGV[@]}")" --argjson replay "$(json_array "$@")" \
+             '{v: 1, ts: $ts, cwd: $cwd, argv: $argv, replay: $replay}')" \
+    || { warn "Could not encode the history entry."; return 0; }
+  with_lock history_append_locked "$entry"
+}
+
+history_load() { # fills HIST[] with valid entries, oldest first; corrupted lines are skipped
+  HIST=()
+  [[ -s "$HISTORY_FILE" ]] || return 0
+  mapfile -t HIST < <(jq -cR 'fromjson? | select(type == "object"
+      and (.replay | type) == "array" and (.replay | length) > 0 and all(.replay[]; type == "string")
+      and (.argv | type) == "array")' -- "$HISTORY_FILE")
+  local total
+  total="$(grep -c . -- "$HISTORY_FILE" || true)"
+  if (( total > ${#HIST[@]} )); then
+    warn "Skipped $(( total - ${#HIST[@]} )) corrupted line(s) in $HISTORY_FILE."
+  fi
+  return 0
+}
+
+cmd_history() {
+  require_jq
+  local n=""
+  case "${1:-}" in
+    "")         ;;
+    clear)      shift; history_clear "$@"; return ;;
+    -h|--help)  cmd_help history; return ;;
+    *)          [[ "$1" =~ ^[1-9][0-9]*$ ]] || usage_error "Invalid history count '$1': expected a positive number or 'clear'." \
+                                                          "Examples: $PROG history, $PROG history 10, $PROG history clear"
+                n="$1"; shift ;;
+  esac
+  (( $# == 0 )) || usage_error "Unexpected argument '$1'." "Usage: $PROG history [N] | $PROG history clear [--force]"
+
+  history_load
+  local total=${#HIST[@]}
+  if (( total == 0 )); then
+    info "History is empty. Session commands (start, make-session, restore) are recorded once they succeed."
+    return 0
+  fi
+  [[ -n "$n" ]] || n=$total
+  local width=${#total} idx ts cmd
+  printf '%s%*s  %-19s  %s%s\n' "$O_BLD" "$width" "#" "WHEN" "COMMAND" "$O_OFF"
+  while IFS="$SEP" read -r idx ts cmd; do
+    printf '%*s  %-19s  %s %s\n' "$width" "$idx" "$ts" "$PROG" "$cmd"
+  done < <(printf '%s\n' "${HIST[@]}" | jq -rs --argjson n "$n" "$JQ_DEFS"'
+      reverse | .[:$n] | to_entries[]
+      | [ (.key + 1 | tostring),
+          (.value.ts | s | if length >= 19 then .[0:10] + " " + .[11:19] else . end),
+          (.value.argv | map(s | q) | join(" ")) ] | join("\u001f")')
+  if (( n > total )); then printf '%s(only %s recorded)%s\n' "$O_DIM" "$(plural "$total" entry entries)" "$O_OFF"; fi
+  return 0
+}
+
+history_clear() {
+  local force=0
+  while (( $# )); do
+    case "$1" in
+      --force|-f) force=1 ;;
+      *) usage_error "Unexpected argument '$1'." "Usage: $PROG history clear [--force]" ;;
+    esac
+    shift
+  done
+  local count
+  count="$(grep -c . -- "$HISTORY_FILE" || true)"
+  if (( count == 0 )); then info "History is already empty."; return 0; fi
+  if (( ! force )) && ! confirm "Delete all $(plural "$count" entry entries) from tmx history?"; then
+    die "Aborted; history was not changed." "Use '$PROG history clear --force' to skip the question."
+  fi
+  with_lock atomic_write "$HISTORY_FILE" < /dev/null
+  info "History cleared."
+}
+
+# cmd_last <N>: replay the last N recorded commands, oldest first. Every session is created
+# detached; only the final one is attached at the end.
+cmd_last() {
+  local n="$1"
+  [[ "$n" =~ ^[1-9][0-9]*$ ]] || usage_error "Invalid count '$n': expected a positive number." "Examples: $PROG last, $PROG last~3"
+  require_jq
+  history_load
+  local total=${#HIST[@]}
+  (( total > 0 )) || die "No history yet, so there is nothing to replay." "Start a session first: $PROG start <name> <root_path>"
+  (( n <= total )) || die "Asked to replay the last $n commands, but only $total $( ((total == 1)) && echo is || echo are) recorded." \
+                          "See them with: $PROG history"
+
+  local i entry shown rc failed=0 final="" final_detached=0
+  local -a args
+  for (( i = total - n; i < total; i++ )); do
+    entry="${HIST[i]}"
+    mapfile -d '' -t args < <(jq -j '.replay[] | (., "\u0000")' <<<"$entry")
+    shown="$(jq -r "$JQ_DEFS"'.argv | map(s | q) | join(" ")' <<<"$entry")"
+    printf '%s→ %s %s%s\n' "$C_DIM" "$PROG" "$shown" "$C_OFF" >&2
+    case "${args[0]:-}" in
+      start|restore) ;;
+      *) warn "Skipping a history entry tmx cannot replay: ${args[0]:-<empty>}"; failed=$((failed + 1)); continue ;;
+    esac
+    set +e
+    ( set -e; export TMX_NO_RECORD=1 TMX_NO_ATTACH=1; replay_one "${args[@]}" )
+    rc=$?
+    set -e
+    if (( rc == 0 )); then
+      final="${args[1]}"
+      final_detached=0
+      [[ "${args[0]}" == restore && " ${args[*]:2} " == *" --detach "* ]] && final_detached=1
+    else
+      failed=$((failed + 1))
+    fi
+  done
+
+  if [[ -n "$final" && "${TMX_NO_ATTACH:-0}" != 1 && $final_detached == 0 ]]; then
+    attach_session "$final"
+  fi
+  if (( failed )); then die "$failed of $n replayed command(s) failed; see the messages above."; fi
+  return 0
+}
+
+replay_one() {
+  local sub="$1"; shift
+  case "$sub" in
+    start)   cmd_start "$@" ;;
+    restore) cmd_restore "$@" ;;
+  esac
+}
+
+# ===================================================== 7. start / make-session ===
+
+# parse_start_opts <flags...>: sets OPT_CODE OPT_EDITOR OPT_DASH and AI_ROLE[] AI_MODE[] AI_CMD[] AI_FLAG[]
 parse_start_opts() {
   OPT_CODE="" OPT_EDITOR=0 OPT_DASH=0
-  AI_CMDS=() AI_FLAGS=()
+  AI_ROLE=() AI_MODE=() AI_CMD=() AI_FLAG=()
   local claude="" codex=""
-  while (($#)); do
+  while (( $# )); do
     case "$1" in
       --code)
-        [[ $# -ge 2 && "$2" != --* ]] || die "--code needs a directory path." "Example: $PROG start api ~/work/api --code src"
+        [[ $# -ge 2 && "$2" != --* ]] || usage_error "--code needs a directory path." "Example: $PROG start api ~/work/api --code src"
         OPT_CODE="$2"; shift 2 ;;
       --code=*)       OPT_CODE="${1#--code=}"; shift ;;
       --editor)       OPT_EDITOR=1; shift ;;
       --dashboard)    OPT_DASH=1; shift ;;
       --claude|--claude-resume)
-        [[ -z "$claude" || "$claude" == "$1" ]] || die "Use either --claude or --claude-resume, not both."
+        [[ -z "$claude" || "$claude" == "$1" ]] || usage_error "Use either --claude or --claude-resume, not both."
         claude="$1"; shift ;;
       --codex|--codex-resume)
-        [[ -z "$codex" || "$codex" == "$1" ]] || die "Use either --codex or --codex-resume, not both."
+        [[ -z "$codex" || "$codex" == "$1" ]] || usage_error "Use either --codex or --codex-resume, not both."
         codex="$1"; shift ;;
-      -h|--help)      usage; exit 0 ;;
-      *)              die "Unknown option '$1'." "Run '$PROG --help' to see the available options." ;;
+      -h|--help)      cmd_help start; exit 0 ;;
+      -*)             usage_error "Unknown option '$1'." "See the available flags with: $PROG help start" ;;
+      *)              usage_error "Unexpected argument '$1'." "Usage: $PROG start [session] <name> <root_path> [flags]" ;;
     esac
   done
   case "$claude" in
-    --claude)        AI_CMDS+=("claude");          AI_FLAGS+=("$claude") ;;
-    --claude-resume) AI_CMDS+=("claude --resume"); AI_FLAGS+=("$claude") ;;
+    --claude)        AI_ROLE+=(claude); AI_MODE+=(fresh);  AI_CMD+=("claude");          AI_FLAG+=("$claude") ;;
+    --claude-resume) AI_ROLE+=(claude); AI_MODE+=(resume); AI_CMD+=("claude --resume"); AI_FLAG+=("$claude") ;;
   esac
   case "$codex" in
-    --codex)         AI_CMDS+=("codex");           AI_FLAGS+=("$codex") ;;
-    --codex-resume)  AI_CMDS+=("codex resume");    AI_FLAGS+=("$codex") ;;
+    --codex)         AI_ROLE+=(codex);  AI_MODE+=(fresh);  AI_CMD+=("codex");           AI_FLAG+=("$codex") ;;
+    --codex-resume)  AI_ROLE+=(codex);  AI_MODE+=(resume); AI_CMD+=("codex resume");    AI_FLAG+=("$codex") ;;
   esac
   return 0
 }
 
-# cmd_start <name> <root> [opts...]
-# Env: TMX_NO_ATTACH=1 to create without attaching, TMX_NO_RECORD=1 to skip history.
+abs_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
+
+# cmd_start <name> <root> [flags...]
+# Env: TMX_NO_ATTACH=1 creates without attaching; TMX_NO_RECORD=1 skips history.
 cmd_start() {
-  require tmux "Install it with: sudo dnf install tmux"
-  [[ $# -ge 2 ]] || die "start needs a session name and a root path." \
-                       "Usage: $PROG start [session] <name> <root_path> [options]"
+  require_tmux
+  (( $# >= 2 )) || usage_error "start needs a session name and a root path." \
+                              "Usage: $PROG start [session] <name> <root_path> [flags]"
   local name="$1" root_in="$2"; shift 2
-  validate_session_name "$name"
+  validate_new_session_name "$name"
   parse_start_opts "$@"
 
   local root
   root="$(abs_dir "$root_in")" || die "Root path '$root_in' does not exist or is not a directory." \
                                       "To create a new project there, use: $PROG make-session <name> <parent_path>"
-
   local workdir="$root"
   if [[ -n "$OPT_CODE" ]]; then
     if [[ "$OPT_CODE" == /* || "$OPT_CODE" == "~"* ]]; then
@@ -170,153 +477,707 @@ cmd_start() {
     fi
   fi
 
-  local ai bin
-  for ai in "${AI_CMDS[@]}"; do
-    bin="${ai%% *}"
-    require "$bin" "Install $bin, or drop the --$bin flag."
+  local role
+  for role in "${AI_ROLE[@]}"; do
+    require "$role" "Install $role, or leave out the --$role flag."
   done
 
-  # Normalised form for history: absolute paths so it replays from anywhere.
-  local -a hist=(start "$name" "$root")
-  [[ -n "$OPT_CODE" ]] && hist+=(--code "$workdir")
-  (( OPT_EDITOR )) && hist+=(--editor)
-  (( OPT_DASH ))   && hist+=(--dashboard)
-  hist+=("${AI_FLAGS[@]}")
-  [[ "${TMX_NO_RECORD:-0}" == 1 ]] || record_history "${hist[@]}"
+  local -a replay=(start "$name" "$root")
+  [[ -n "$OPT_CODE" ]] && replay+=(--code "$workdir")
+  (( OPT_EDITOR )) && replay+=(--editor)
+  (( OPT_DASH ))   && replay+=(--dashboard)
+  replay+=("${AI_FLAG[@]}")
 
-  if session_exists "$name"; then
+  if session_id_of "$name" >/dev/null; then
+    history_record "${replay[@]}"
     if [[ "${TMX_NO_ATTACH:-0}" == 1 ]]; then
       info "Session '$name' is already running."
     else
       info "Session '$name' is already running; attaching to it."
-      attach_to "$name"
+      attach_session "$name"
     fi
     return 0
   fi
 
-  local main
-  main="$(tmux new-session -d -s "$name" -c "$workdir" -P -F '#{pane_id}')"
-  local focus="$main"
-  (( OPT_EDITOR )) && run_in_pane "$main" "$EDITOR_CMD ."
+  build_start_session "$name" "$root" "$workdir" "${replay[@]}"
+  history_record "${replay[@]}"
+  info "Created session '$name' in $workdir"
+  if [[ "${TMX_NO_ATTACH:-0}" != 1 ]]; then attach_session "$name"; fi
+  return 0
+}
 
+# build_start_session <name> <root> <workdir> <replay...>: create the panes for start's flags.
+# If anything fails after the session exists, the half-built session is removed.
+build_start_session() {
+  local name="$1" root="$2" workdir="$3"; shift 3
+  local out sid main
+  out="$(tmux new-session -d -s "$name" -c "$workdir" -P -F '#{session_id} #{pane_id}')" \
+    || die "tmux could not create session '$name'."
+  read -r sid main <<<"$out"
+
+  abort_start() { tmux kill-session -t "$sid" 2>/dev/null || true; die "Could not build session '$name': $1"; }
+
+  local argv_json="null" replay_json="null"
+  if have jq; then argv_json="$(json_array "${ORIG_ARGV[@]}")"; replay_json="$(json_array "$@")"; fi
+  tag_session "$sid" "$root" "$EDITOR_CMD" "$argv_json" "$replay_json" || abort_start "tagging the session failed"
+
+  if (( OPT_EDITOR )); then
+    tag_pane "$main" editor "" "$EDITOR_CMD ." || abort_start "tagging the editor pane failed"
+    type_in_pane "$main" "$EDITOR_CMD ."      || abort_start "launching the editor failed"
+  fi
+
+  local -a slots=()
   if (( OPT_DASH )); then
+    # Dashboard: full-height left pane, right side split into top and bottom.
     local right_top right_bottom
-    right_top="$(split_pane "$main" -h "$workdir")"
-    right_bottom="$(split_pane "$right_top" -v "$workdir")"
-    (( ${#AI_CMDS[@]} >= 1 )) && run_in_pane "$right_top"    "${AI_CMDS[0]}"
-    (( ${#AI_CMDS[@]} >= 2 )) && run_in_pane "$right_bottom" "${AI_CMDS[1]}"
+    right_top="$(split_pane "$main" -h "$workdir")"         || abort_start "splitting the window failed"
+    right_bottom="$(split_pane "$right_top" -v "$workdir")" || abort_start "splitting the window failed"
+    slots=("$right_top" "$right_bottom")
   else
+    # Without --dashboard every AI tool gets its own new pane to the right.
     local prev="" pane i
-    for i in "${!AI_CMDS[@]}"; do
-      if (( i == 0 )); then pane="$(split_pane "$main" -h "$workdir")"
-      else                  pane="$(split_pane "$prev" -v "$workdir")"
+    for i in "${!AI_CMD[@]}"; do
+      if (( i == 0 )); then pane="$(split_pane "$main" -h "$workdir")" || abort_start "splitting the window failed"
+      else                  pane="$(split_pane "$prev" -v "$workdir")" || abort_start "splitting the window failed"
       fi
-      run_in_pane "$pane" "${AI_CMDS[$i]}"
-      prev="$pane"
+      slots+=("$pane"); prev="$pane"
     done
   fi
 
-  tmux select-pane -t "$focus"
-  info "Created session '$name' in $workdir"
-  [[ "${TMX_NO_ATTACH:-0}" == 1 ]] || attach_to "$name"
+  local i
+  for i in "${!AI_CMD[@]}"; do
+    tag_pane "${slots[i]}" "${AI_ROLE[i]}" "${AI_MODE[i]}" "${AI_CMD[i]}" || abort_start "tagging a pane failed"
+    type_in_pane "${slots[i]}" "${AI_CMD[i]}" || abort_start "launching ${AI_ROLE[i]} failed"
+  done
+  tmux select-pane -t "$main" || true
 }
 
-# ----------------------------------------------------------- make-session ---
-
 cmd_make_session() {
-  require tmux "Install it with: sudo dnf install tmux"
-  [[ $# -ge 2 ]] || die "make-session needs a project name and a path." \
-                       "Usage: $PROG make-session <project_name> <parent_path> [options]"
+  require_tmux
+  (( $# >= 2 )) || usage_error "make-session needs a project name and a path." \
+                              "Usage: $PROG make-session <project_name> <parent_path> [flags]"
   local name="$1" parent_in="$2"; shift 2
-  validate_session_name "$name"
-  [[ "$name" != */* ]] || die "Project name '$name' must not contain '/'." \
-                              "Pass the location as the second argument: $PROG make-session ${name##*/} ${name%/*}"
+  validate_new_session_name "$name"
+  [[ "$name" != */* ]] || usage_error "Project name '$name' must not contain '/'." \
+                                      "Pass the location as the second argument: $PROG make-session ${name##*/} ${name%/*}"
+  local a
+  for a in "$@"; do if [[ "$a" == -h || "$a" == --help ]]; then cmd_help make-session; exit 0; fi; done
 
   local parent
   parent="$(abs_dir "${parent_in/#\~/$HOME}")" || die "Parent path '$parent_in' does not exist." \
-                                                     "Create it first: mkdir -p '$parent_in'"
+                                                     "Create it first: mkdir -p $(sh_quote "$parent_in")"
   local target="$parent/$name"
 
   # Check every collision before touching anything.
   local -a problems=()
-  if [[ -e "$target" ]]; then
+  if [[ -e "$target" || -L "$target" ]]; then
     if [[ -d "$target" ]]; then problems+=("A directory already exists at: $target")
-    else                       problems+=("A file (not a directory) already exists at: $target")
+    else                        problems+=("A file (not a directory) already exists at: $target")
     fi
   fi
-  session_exists "$name" && problems+=("A tmux session named '$name' is already running.")
+  session_id_of "$name" >/dev/null && problems+=("A tmux session named '$name' is already running.")
+  [[ -f "$(session_file "$name")" ]] && problems+=("A saved session configuration named '$name' already exists.")
 
-  if ((${#problems[@]})); then
-    printf '%s%s: error:%s cannot create project '\''%s'\'' - name collision:\n' \
-      "$C_RED" "$PROG" "$C_OFF" "$name" >&2
+  if (( ${#problems[@]} )); then
+    printf '%s%s: error:%s cannot create project '\''%s'\'' - name collision:\n' "$C_RED" "$PROG" "$C_OFF" "$name" >&2
     local p; for p in "${problems[@]}"; do printf '  - %s\n' "$p" >&2; done
     if [[ -d "$target" ]]; then
-      printf '%s  Pick a different name, or open the existing project with:\n    %s start %q %q%s\n' \
-        "$C_DIM" "$PROG" "$name" "$target" "$C_OFF" >&2
+      printf '%s  Pick a different name, or open the existing project with:\n    %s start %s %s%s\n' \
+        "$C_DIM" "$PROG" "$(sh_quote "$name")" "$(sh_quote "$target")" "$C_OFF" >&2
+    elif session_id_of "$name" >/dev/null; then
+      printf '%s  Pick a different name, or attach to the running session with:\n    %s attach %s%s\n' \
+        "$C_DIM" "$PROG" "$(sh_quote "$name")" "$C_OFF" >&2
     else
-      printf '%s  Pick a different name, or attach to the running session with:\n    tmux attach -t %q%s\n' \
-        "$C_DIM" "$name" "$C_OFF" >&2
+      printf '%s  Pick a different name, or rebuild the saved session with:\n    %s restore %s%s\n' \
+        "$C_DIM" "$PROG" "$(sh_quote "$name")" "$C_OFF" >&2
     fi
-    exit 1
+    exit "$EXIT_FAIL"
   fi
 
-  # Validate options before creating the directory.
-  local a; for a in "$@"; do [[ "$a" == -h || "$a" == --help ]] && { usage; exit 0; }; done
-  ( parse_start_opts "$@" ) || exit 1
-
+  parse_start_opts "$@"   # validate flags before creating the directory
   mkdir -- "$target" || die "Could not create directory '$target'."
   info "Created project directory $target"
   cmd_start "$name" "$target" "$@"
 }
 
-# ------------------------------------------------------------------- last ---
+# ============================================= 8. list / attach / kill ===
 
-read_history() { # fills HIST_LINES[]
-  HIST_LINES=()
-  [[ -s "$HISTORY_FILE" ]] && mapfile -t HIST_LINES < "$HISTORY_FILE"
+cmd_list() {
+  (( $# == 0 )) || { [[ "$1" == -h || "$1" == --help ]] && { cmd_help list; return 0; }
+                     usage_error "'$PROG list' takes no arguments."; }
+  require_tmux
+  local current=""
+  [[ -n "${TMUX:-}" ]] && current="$(tmux display-message -p '#{session_id}' 2>/dev/null || true)"
+
+  local -a lines=() running=()
+  mapfile -t lines < <(tmux list-sessions -F "#{session_id}${SEP}#{session_name}${SEP}#{session_windows}${SEP}#{session_attached}${SEP}#{@tmx_root}${SEP}#{session_path}" 2>/dev/null || true)
+
+  if (( ${#lines[@]} == 0 )); then
+    info "No active tmux sessions."
+    printf '  %sStart one with: %s start <name> <root_path>%s\n' "$C_DIM" "$PROG" "$C_OFF" >&2
+  else
+    local -a c_name=(NAME) c_root=(ROOT) c_win=(WINDOWS) c_pane=(PANES) c_stat=(STATUS) c_saved=(SAVED)
+    local line id name windows attached root spath status
+    for line in "${lines[@]}"; do
+      IFS="$SEP" read -r id name windows attached root spath <<<"$line"
+      running+=("$name")
+      [[ -n "$root" ]] || root="$spath"
+      if (( attached > 0 )); then status="attached"; else status="detached"; fi
+      [[ "$id" == "$current" ]] && status+=" *"
+      c_name+=("$name"); c_root+=("$(tilde "$root")"); c_win+=("$windows")
+      c_pane+=("$(tmux list-panes -s -t "$id" -F x 2>/dev/null | wc -l)")
+      c_stat+=("$status")
+      if [[ -f "$(session_file "$name")" ]]; then c_saved+=("yes"); else c_saved+=("no"); fi
+    done
+    local w1=0 w2=0 w5=0 i
+    for i in "${!c_name[@]}"; do
+      (( ${#c_name[i]} > w1 )) && w1=${#c_name[i]}
+      (( ${#c_root[i]} > w2 )) && w2=${#c_root[i]}
+      (( ${#c_stat[i]} > w5 )) && w5=${#c_stat[i]}
+    done
+    for i in "${!c_name[@]}"; do
+      (( i == 0 )) && printf '%s' "$O_BLD"
+      printf '%-*s  %-*s  %7s  %5s  %-*s  %s\n' "$w1" "${c_name[i]}" "$w2" "${c_root[i]}" \
+        "${c_win[i]}" "${c_pane[i]}" "$w5" "${c_stat[i]}" "${c_saved[i]}"
+      (( i == 0 )) && printf '%s' "$O_OFF"
+    done
+    [[ -n "$current" ]] && printf '%s* = the session you are in%s\n' "$O_DIM" "$O_OFF"
+  fi
+
+  # Saved configurations that are not running.
+  if have jq; then
+    local f saved_name r
+    local -a stopped=()
+    for f in "$SESSIONS_DIR"/*.json; do
+      saved_name="$(jq -r '.name // empty' -- "$f" 2>/dev/null || true)"
+      if [[ -z "$saved_name" ]]; then stopped+=("$(basename -- "$f") (corrupted)"); continue; fi
+      for r in "${running[@]}"; do [[ "$r" == "$saved_name" ]] && continue 2; done
+      stopped+=("$saved_name")
+    done
+    if (( ${#stopped[@]} )); then
+      local joined
+      joined="$(printf '%s, ' "${stopped[@]}")"
+      printf '\nSaved but not running: %s\n' "${joined%, }"
+      printf '%sRebuild one with: %s restore <name>%s\n' "$O_DIM" "$PROG" "$O_OFF"
+    fi
+  fi
   return 0
 }
 
-cmd_last() {
-  local n="$1"
-  [[ "$n" =~ ^[1-9][0-9]*$ ]] || die "Invalid count '$n' in 'last~$n'." "Use e.g.: $PROG last~3"
-  read_history
-  local total=${#HIST_LINES[@]}
-  (( total > 0 )) || die "No tmx history yet." "Start a session first: $PROG start <name> <root_path>"
-  (( n <= total )) || die "Asked for the last $n commands, but only $total are recorded." \
-                          "See them with: $PROG history"
-
-  local i line
-  local -a args
-  for (( i = total - n; i < total; i++ )); do
-    line="${HIST_LINES[$i]}"
-    eval "args=($line)"
-    printf '%s→ %s %s%s\n' "$C_DIM" "$PROG" "$line" "$C_OFF" >&2
-    [[ "${args[0]:-}" == start ]] || die "Corrupt history entry: $line"
-    # Create all but the newest detached; attach to the newest one.
-    if (( i < total - 1 )); then
-      TMX_NO_RECORD=1 TMX_NO_ATTACH=1 cmd_start "${args[@]:1}"
-    else
-      TMX_NO_RECORD=1 cmd_start "${args[@]:1}"
+# parse_name_flag <command> <flag|""> <args...>: sets ARG_NAME and ARG_FLAG (1 if flag given)
+parse_name_flag() {
+  local cmd="$1" flag="$2" opts_done=0; shift 2
+  ARG_NAME="" ARG_FLAG=0
+  local have_name=0
+  while (( $# )); do
+    if (( !opts_done )) && [[ "$1" == -- ]]; then opts_done=1
+    elif (( !opts_done )) && [[ -n "$flag" && "$1" == "$flag" ]]; then ARG_FLAG=1
+    elif (( !opts_done )) && [[ "$1" == -h || "$1" == --help ]]; then cmd_help "$cmd"; exit 0
+    elif (( !opts_done )) && [[ "$1" == -* ]]; then usage_error "Unknown option '$1' for '$PROG $cmd'." "See: $PROG help $cmd"
+    elif (( !have_name )); then ARG_NAME="$1"; have_name=1
+    else usage_error "Unexpected argument '$1'." "See: $PROG help $cmd"
     fi
+    shift
   done
+  (( have_name )) || usage_error "'$PROG $cmd' needs a session name." "Usage: $(usage_line "$cmd")"
+  check_name "$ARG_NAME"
 }
 
-cmd_history() {
-  read_history
-  ((${#HIST_LINES[@]})) || { info "No history yet."; return 0; }
-  local total=${#HIST_LINES[@]} i
-  for (( i = 0; i < total; i++ )); do
-    printf '%s%4s%s  %s %s\n' "$C_DIM" "~$(( total - i ))" "$C_OFF" "$PROG" "${HIST_LINES[$i]}"
-  done
+cmd_attach() {
+  parse_name_flag attach "" "$@"
+  require_tmux
+  local sid
+  if ! sid="$(session_id_of "$ARG_NAME")"; then
+    local -a hints=("See running sessions with: $PROG list")
+    [[ -f "$(session_file "$ARG_NAME")" ]] && hints+=("A saved configuration exists; rebuild it with: $PROG restore $(sh_quote "$ARG_NAME")")
+    die "No running session named '$ARG_NAME'." "${hints[@]}"
+  fi
+  if [[ -n "${TMUX:-}" && "$(tmux display-message -p '#{session_id}' 2>/dev/null || true)" == "$sid" ]]; then
+    info "You are already in session '$ARG_NAME'."
+    return 0
+  fi
+  attach_session "$ARG_NAME"
 }
 
-# ---------------------------------------------------------------- browser ---
+cmd_kill() {
+  parse_name_flag kill --force "$@"
+  require_tmux
+  local name="$ARG_NAME" sid
+  sid="$(session_id_of "$name")" || die "No running session named '$name'." "See running sessions with: $PROG list"
+  if (( ! ARG_FLAG )); then
+    local windows panes
+    read -r windows panes <<<"$(session_counts "$sid")"
+    if ! confirm "Kill session '$name' ($(plural "$windows" window), $(plural "$panes" pane))? Programs running in it will be terminated."; then
+      die "Aborted; session '$name' is still running." "Use '$PROG kill $(sh_quote "$name") --force' to skip the question."
+    fi
+  fi
+  tmux kill-session -t "$sid" || die "tmux could not kill session '$name'."
+  info "Killed session '$name'."
+  if [[ -f "$(session_file "$name")" ]]; then
+    printf '  %sIts saved configuration was kept; rebuild it with: %s restore %s%s\n' "$C_DIM" "$PROG" "$(sh_quote "$name")" "$C_OFF" >&2
+  fi
+  return 0
+}
+
+# ================================================================== 9. save ===
+
+# pane_foreground <shell_pid>: print the foreground process group of the pane's terminal,
+# if a program (not the pane's shell itself) is in the foreground.
+pane_foreground() {
+  local tpgid
+  tpgid="$(ps -o tpgid= -p "$1" 2>/dev/null | tr -d ' ')" || return 1
+  [[ "$tpgid" =~ ^[0-9]+$ && "$tpgid" != "$1" && -r "/proc/$tpgid/cmdline" ]] || return 1
+  printf '%s' "$tpgid"
+}
+
+proc_argv_json() { # proc_argv_json <pid>: the process's argv as a JSON array
+  [[ -r "/proc/$1/cmdline" ]] || return 1
+  jq -Rsc 'split("\u0000") | if length > 0 and .[-1] == "" then .[:-1] else . end' < "/proc/$1/cmdline"
+}
+
+program_name() { # program_name <pid> <argv_json>: the program's name, seeing through node/bun wrappers
+  local name
+  name="$(jq -r '
+    ((.[0] // "") | sub(".*/"; "")) as $b
+    | ((.[1] // "") | sub(".*/"; "") | sub("\\.(js|mjs)$"; "")) as $b1
+    | if ($b == "node" or $b == "bun") and ($b1 == "claude" or $b1 == "codex") then $b1 else $b end' <<<"$2")"
+  [[ -n "$name" ]] || name="$(cat "/proc/$1/comm" 2>/dev/null || true)"
+  printf '%s' "$name"
+}
+
+is_restorable() {
+  local c
+  for c in "${CFG_RESTORABLE[@]}"; do [[ "$c" == "$1" ]] && return 0; done
+  return 1
+}
+
+detect_mode() { # detect_mode <claude|codex> <argv_json>: "resume" or "fresh"
+  if jq -e --arg p "$1" '
+       if $p == "claude" then any(.[]; . == "--resume" or . == "-r" or . == "--continue" or . == "-c" or startswith("--resume="))
+       else any(.[]; . == "resume") end' <<<"$2" >/dev/null 2>&1; then
+    printf 'resume'
+  else
+    printf 'fresh'
+  fi
+}
+
+# conversation_id <claude|codex> <pgid> <argv_json>: the conversation the running program is in.
+#   Claude Code: ~/.claude/sessions/<pid>.json (or $CLAUDE_CONFIG_DIR) holds the live sessionId.
+#   Codex: the rollout file the process keeps open, ~/.codex/sessions/.../rollout-*-<uuid>.jsonl.
+#   Fallback for both: an id passed on the command line ("--resume <id>" / "resume <id>").
+conversation_id() {
+  local role="$1" pgid="$2" argv_json="$3" pid id fd target
+  local -a pids=("$pgid")
+  if have pgrep; then mapfile -t pids < <(pgrep -g "$pgid" 2>/dev/null || printf '%s\n' "$pgid"); fi
+  if [[ "$role" == claude ]]; then
+    local dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+    for pid in "${pids[@]}"; do
+      [[ -f "$dir/$pid.json" ]] || continue
+      id="$(jq -r --argjson pid "$pid" 'select(.pid == $pid) | .sessionId // empty' -- "$dir/$pid.json" 2>/dev/null || true)"
+      if [[ "$id" =~ $UUID_RE ]]; then printf '%s' "$id"; return 0; fi
+    done
+  else
+    local home="${CODEX_HOME:-$HOME/.codex}"
+    for pid in "${pids[@]}"; do
+      for fd in "/proc/$pid/fd/"*; do
+        target="$(readlink -- "$fd" 2>/dev/null)" || continue
+        if [[ "$target" == "$home/sessions/"*rollout-*.jsonl && "$target" =~ ([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$ ]]; then
+          printf '%s' "${BASH_REMATCH[1]}"; return 0
+        fi
+      done
+    done
+  fi
+  local flag; if [[ "$role" == claude ]]; then flag="--resume"; else flag="resume"; fi
+  id="$(jq -r --arg f "$flag" 'first(range(0; length - 1) as $i | select(.[$i] == $f or .[$i] == "-r") | .[$i + 1]) // empty' <<<"$argv_json" 2>/dev/null || true)"
+  if [[ "$id" =~ $UUID_RE ]]; then printf '%s' "$id"; return 0; fi
+  return 1
+}
+
+# describe_pane <shell_pid> <tag_role> <tag_mode> <tag_launch>
+# Sets PANE_LAUNCH_JSON (what to relaunch on restore, or null) and PANE_NOTE (a program that
+# is running but will not be relaunched).
+describe_pane() {
+  local shell_pid="$1" role="$2" mode="$3" launch="$4"
+  local fg="" argv_json="[]" prog="" conv=""
+  PANE_LAUNCH_JSON="null" PANE_NOTE="" PANE_PROGRAM=""
+  if fg="$(pane_foreground "$shell_pid")"; then
+    argv_json="$(proc_argv_json "$fg")" || argv_json="[]"
+    prog="$(program_name "$fg" "$argv_json")"
+    PANE_PROGRAM="$prog"
+  else
+    fg=""
+  fi
+  if [[ -z "$role" || "$role" == shell ]]; then        # untagged: recognise Claude Code / Codex
+    case "$prog" in claude|codex) role="$prog"; mode="$(detect_mode "$prog" "$argv_json")" ;; esac
+  fi
+  case "$role" in
+    editor)
+      PANE_LAUNCH_JSON="$(jq -cn --arg c "${launch:-$EDITOR_CMD .}" '{kind: "editor", command: $c}')" ;;
+    claude|codex)
+      if [[ -n "$fg" && "$prog" == "$role" ]]; then conv="$(conversation_id "$role" "$fg" "$argv_json")" || conv=""; fi
+      PANE_LAUNCH_JSON="$(jq -cn --arg k "$role" --arg m "${mode:-fresh}" --arg id "$conv" \
+        '{kind: $k, mode: $m, conversation_id: (if $id == "" then null else $id end)}')" ;;
+    *)
+      if [[ -n "$prog" ]]; then
+        if is_restorable "$prog" && [[ "$argv_json" != "[]" ]]; then
+          PANE_LAUNCH_JSON="$(jq -cn --argjson a "$argv_json" '{kind: "command", argv: $a}')"
+        else
+          PANE_NOTE="$prog"
+        fi
+      fi ;;
+  esac
+}
+
+# capture_session <sid> <name> <created_at> <modified_at>: print the session as JSON
+capture_session() {
+  local sid="$1" name="$2" created="$3" modified="$4"
+  local root editor argv_json replay_json
+  root="$(tmux show-options -qv -t "$sid" @tmx_root)"
+  [[ -n "$root" ]] || root="$(tmux display-message -p -t "$sid" '#{session_path}')"
+  editor="$(tmux show-options -qv -t "$sid" @tmx_editor)"
+  [[ -n "$editor" ]] || editor="$EDITOR_CMD"
+  argv_json="$(tmux show-options -qv -t "$sid" @tmx_argv)"
+  replay_json="$(tmux show-options -qv -t "$sid" @tmx_replay)"
+  jq -e 'type == "array"' <<<"${argv_json:-null}" >/dev/null 2>&1   || argv_json="null"
+  jq -e 'type == "array"' <<<"${replay_json:-null}" >/dev/null 2>&1 || replay_json="null"
+
+  local -a panes=() windows=()
+  local wid pid pidx pact ppid pl pt pw ph pcmd trole tmode tlaunch pcwd wname
+  while IFS="$SEP" read -r -u 3 wid pid pidx pact ppid pl pt pw ph pcmd trole tmode tlaunch wname pcwd; do
+    describe_pane "$ppid" "$trole" "$tmode" "$tlaunch"
+    panes+=("$(jq -cn --arg wid "$wid" --argjson index "$pidx" --argjson active "$([[ $pact == 1 ]] && echo true || echo false)" \
+      --arg cwd "$pcwd" --argjson left "$pl" --argjson top "$pt" --argjson width "$pw" --argjson height "$ph" \
+      --arg cur "$pcmd" --arg running "$PANE_PROGRAM" --argjson launch "$PANE_LAUNCH_JSON" \
+      '{window_id: $wid, index: $index, active: $active, cwd: $cwd, left: $left, top: $top,
+        width: $width, height: $height, current_command: $cur,
+        running: (if $running == "" then null else $running end), launch: $launch}')")
+  done 3< <(tmux list-panes -s -t "$sid" -F "#{window_id}${SEP}#{pane_id}${SEP}#{pane_index}${SEP}#{pane_active}${SEP}#{pane_pid}${SEP}#{pane_left}${SEP}#{pane_top}${SEP}#{pane_width}${SEP}#{pane_height}${SEP}#{pane_current_command}${SEP}#{@tmx_role}${SEP}#{@tmx_mode}${SEP}#{@tmx_launch}${SEP}#{window_name}${SEP}#{pane_current_path}")
+
+  local widx wact ww wh wlayout local_ar global_ar auto
+  global_ar="$(tmux show-options -gwv automatic-rename 2>/dev/null || true)"
+  while IFS="$SEP" read -r -u 3 wid widx wname wact ww wh wlayout; do
+    local_ar="$(tmux show-options -wv -t "$wid" automatic-rename 2>/dev/null || true)"
+    if [[ "$local_ar" == off || ( -z "$local_ar" && "$global_ar" == off ) ]]; then auto=false; else auto=true; fi
+    windows+=("$(jq -cn --arg id "$wid" --argjson index "$widx" --arg name "$wname" --argjson auto "$auto" \
+      --argjson active "$([[ $wact == 1 ]] && echo true || echo false)" --argjson width "$ww" --argjson height "$wh" \
+      --arg layout "$wlayout" \
+      '{id: $id, index: $index, name: $name, auto_name: $auto, active: $active, width: $width, height: $height, layout: $layout}')")
+  done 3< <(tmux list-windows -t "$sid" -F "#{window_id}${SEP}#{window_index}${SEP}#{window_name}${SEP}#{window_active}${SEP}#{window_width}${SEP}#{window_height}${SEP}#{window_layout}")
+
+  jq -n --argjson panes "$(printf '%s\n' "${panes[@]}" | jq -sc .)" \
+        --argjson windows "$(printf '%s\n' "${windows[@]}" | jq -sc .)" \
+        --argjson schema "$SCHEMA_VERSION" --arg tmx_version "$TMX_VERSION" \
+        --arg tmux_version "$(tmux -V | sed 's/^tmux //')" \
+        --arg name "$name" --arg root "$root" --arg editor "$editor" \
+        --arg created "$created" --arg modified "$modified" \
+        --argjson argv "$argv_json" --argjson replay "$replay_json" '
+    ($windows | sort_by(.index)
+      | map(. as $w | $w + {panes: ([$panes[] | select(.window_id == $w.id) | del(.window_id)] | sort_by(.index))} | del(.id))
+    ) as $ws
+    | ([$ws[].panes[].launch | select(. != null)]) as $launches
+    | {
+        schema: $schema, tmx_version: $tmx_version, tmux_version: $tmux_version,
+        name: $name, root: $root, editor: $editor,
+        created_at: $created, modified_at: $modified,
+        creation_command: (if $argv == null then null else {argv: $argv, replay: $replay} end),
+        features: {
+          editor: any($launches[]; .kind == "editor"),
+          claude: [$launches[] | select(.kind == "claude") | {mode, conversation_id}],
+          codex:  [$launches[] | select(.kind == "codex")  | {mode, conversation_id}]
+        },
+        selected: {
+          window_index: ([$ws[] | select(.active) | .index] | first // null),
+          pane_index: ([$ws[] | select(.active) | .panes[] | select(.active) | .index] | first // null)
+        },
+        windows: $ws
+      }'
+}
+
+cmd_save() {
+  parse_name_flag save --force "$@"
+  require_tmux; require_jq
+  local name="$ARG_NAME" sid file now created
+  sid="$(session_id_of "$name")" || die "No running session named '$name', so there is nothing to save." \
+                                        "See running sessions with: $PROG list"
+  file="$(session_file "$name")"
+  now="$(date -Iseconds)"
+  created="$now"
+  if [[ -e "$file" ]]; then
+    local previous
+    previous="$(jq -r '.modified_at // empty' -- "$file" 2>/dev/null || true)"
+    if (( ! ARG_FLAG )) && ! confirm "A saved configuration for '$name' already exists${previous:+ (saved $previous)}. Overwrite it?"; then
+      die "Aborted; the existing configuration was kept." "Use '$PROG save $(sh_quote "$name") --force' to overwrite without asking."
+    fi
+    created="$(jq -r '.created_at // empty' -- "$file" 2>/dev/null || true)"
+    [[ -n "$created" ]] || created="$now"
+  fi
+
+  local json
+  json="$(capture_session "$sid" "$name" "$created" "$now")" || die "Could not read the layout of session '$name'."
+  printf '%s\n' "$json" | with_lock atomic_write "$file"
+
+  local windows panes note
+  read -r windows panes <<<"$(jq -r '"\(.windows | length) \([.windows[].panes[]] | length)"' <<<"$json")"
+  info "Saved '$name' ($(plural "$windows" window), $(plural "$panes" pane)) to $(tilde "$file")"
+  # Programs that are running but will not be relaunched by restore.
+  while IFS= read -r note; do
+    [[ -n "$note" ]] && printf '  %snote: %s%s\n' "$C_DIM" "$note" "$C_OFF" >&2
+  done < <(jq -r '.windows[] | .name as $w | .panes[] | select(.launch == null and .running != null)
+      | "window \($w | @json), pane \(.index) runs \(.running | @json), which is not in restorable_commands; restore opens a shell there"' <<<"$json")
+  return 0
+}
+
+# =============================================================== 10. restore ===
+
+read -r -d '' JQ_VALIDATE <<'JQ' || true
+def num: type == "number";
+type == "object"
+and .schema == 1
+and (.name | type) == "string" and .name == $name
+and (.root | type) == "string" and (.root | length) > 0
+and (.windows | type) == "array" and (.windows | length) > 0
+and all(.windows[];
+      type == "object"
+      and (.name | type) == "string"
+      and (.layout | type) == "string"
+      and (.panes | type) == "array" and (.panes | length) > 0
+      and all(.panes[];
+            type == "object" and (.cwd | type) == "string" and (.index | num)
+            and (.launch == null or ((.launch | type) == "object"
+                 and (.launch.kind | IN("editor", "claude", "codex", "command"))
+                 and (if .launch.kind == "command" then (.launch.argv | type) == "array" and (.launch.argv | length) > 0 and all(.launch.argv[]; type == "string")
+                      elif .launch.kind == "editor" then (.launch.command | type) == "string"
+                      else true end)))))
+JQ
+
+# The saved file flattened into NUL-separated records:
+#   W name auto_name layout active width height pane_count
+#   P cwd active kind mode conversation_id editor_command argv0 argv_shell_quoted
+read -r -d '' JQ_RECORDS <<'JQ' || true
+.windows[]
+| (["W", (.name | s), (.auto_name | s), (.layout | s), (.active | s), (.width | s), (.height | s), (.panes | length | s)],
+   (.panes | sort_by(.index)[]
+    | ["P", (.cwd | s), (.active | s), (.launch.kind | s), (.launch.mode | s), (.launch.conversation_id | s),
+       (.launch.command | s), ((.launch.argv // [])[0] | s), ((.launch.argv // []) | map(q) | join(" "))]))
+| .[] | (., "\u0000")
+JQ
+
+transcript_exists() { # transcript_exists <claude|codex> <id>
+  [[ "$2" =~ $UUID_RE ]] || return 1
+  local found=""
+  if [[ "$1" == claude ]]; then
+    found="$(find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -maxdepth 2 -name "$2.jsonl" -print -quit 2>/dev/null || true)"
+  else
+    found="$(find "${CODEX_HOME:-$HOME/.codex}/sessions" -name "rollout-*$2.jsonl" -print -quit 2>/dev/null || true)"
+  fi
+  [[ -n "$found" ]]
+}
+
+# plan_pane <cwd> <active> <kind> <mode> <conv_id> <editor_cmd> <argv0> <argv_quoted>
+# Works out what to run in a restored pane; missing directories and programs degrade to a shell.
+plan_pane() {
+  local cwd="$1" active="$2" kind="$3" mode="$4" conv="$5" editor="$6" argv0="$7" argv_quoted="$8"
+  local cmd="" role="" pmode=""
+  if [[ ! -d "$cwd" ]]; then
+    warn "Directory '$cwd' no longer exists; that pane will open in $RESTORE_ROOT."
+    cwd="$RESTORE_ROOT"
+  fi
+  case "$kind" in
+    "") ;;
+    editor)
+      local bin="${editor%% *}"
+      if have "$bin"; then cmd="$editor"; role=editor
+      else warn "Editor '$bin' is not installed; that pane will be a plain shell."
+      fi ;;
+    claude|codex)
+      if ! have "$kind"; then
+        warn "'$kind' is not installed; its pane will be a plain shell."
+      else
+        role="$kind"; pmode="${mode:-fresh}"
+        if [[ -n "$conv" ]] && ! transcript_exists "$kind" "$conv"; then
+          warn "Saved $kind conversation $conv was not found on disk; not resuming it."
+          conv=""
+        fi
+        if [[ -n "$conv" ]]; then
+          if [[ "$kind" == claude ]]; then cmd="claude --resume $conv"; else cmd="codex resume $conv"; fi
+        elif [[ "$pmode" == resume ]]; then
+          if [[ "$kind" == claude ]]; then cmd="claude --resume"; else cmd="codex resume"; fi
+        else
+          cmd="$kind"
+        fi
+      fi ;;
+    command)
+      if have "$argv0"; then cmd="$argv_quoted"
+      else warn "'$argv0' is not installed; its pane will be a plain shell."
+      fi ;;
+    *) warn "Unknown launch kind '$kind'; that pane will be a plain shell." ;;
+  esac
+  P_CWD+=("$cwd") P_ACTIVE+=("$active") P_CMD+=("$cmd") P_ROLE+=("$role") P_MODE+=("$pmode")
+}
+
+restore_plan() { # restore_plan <file>: fills the W_* and P_* arrays
+  W_NAME=() W_AUTO=() W_LAYOUT=() W_ACTIVE=() W_W=() W_H=() W_FIRST=() W_COUNT=()
+  P_CWD=() P_ACTIVE=() P_CMD=() P_ROLE=() P_MODE=()
+  local -a f=()
+  mapfile -d '' -t f < <(jq -j "$JQ_DEFS$JQ_RECORDS" -- "$1")
+  local i=0 n=${#f[@]} width height
+  while (( i < n )); do
+    case "${f[i]}" in
+      W)
+        width="${f[i+5]}" height="${f[i+6]}"
+        [[ "$width" =~ ^[1-9][0-9]*$ ]] || width=200
+        [[ "$height" =~ ^[1-9][0-9]*$ ]] || height=50
+        W_NAME+=("${f[i+1]}") W_AUTO+=("${f[i+2]}") W_LAYOUT+=("${f[i+3]}") W_ACTIVE+=("${f[i+4]}")
+        W_W+=("$width") W_H+=("$height") W_COUNT+=("${f[i+7]}") W_FIRST+=("${#P_CWD[@]}")
+        i=$((i + 8)) ;;
+      P)
+        plan_pane "${f[@]:i+1:8}"
+        i=$((i + 9)) ;;
+      *) die "The saved configuration could not be read (unexpected record)." ;;
+    esac
+  done
+  (( ${#W_NAME[@]} > 0 )) || die "The saved configuration has no windows."
+}
+
+# restore_build <name> <idfile>: create the session from the plan. Runs in a subshell with
+# errexit; the session id is written to <idfile> so the caller can clean up on failure.
+restore_build() {
+  local name="$1" idfile="$2"
+  local w k p sid wid first out pane active_wid="" size
+  local -a resized=() pane_ids=()
+  for (( w = 0; w < ${#W_NAME[@]}; w++ )); do
+    p="${W_FIRST[w]}"
+    local -a name_args=()
+    [[ "${W_AUTO[w]}" == true ]] || name_args=(-n "${W_NAME[w]}")
+    if (( w == 0 )); then
+      out="$(tmux new-session -d -s "$name" "${name_args[@]}" -c "${P_CWD[p]}" -x "${W_W[w]}" -y "${W_H[w]}" \
+               -P -F '#{session_id} #{window_id} #{pane_id}')"
+      read -r sid wid first <<<"$out"
+      printf '%s' "$sid" > "$idfile"
+    else
+      out="$(tmux new-window -d -t "$sid:" "${name_args[@]}" -c "${P_CWD[p]}" -P -F '#{window_id} #{pane_id}')"
+      read -r wid first <<<"$out"
+    fi
+    # Layouts are applied at the size they were saved at; tmux rescales them when a client attaches.
+    size="$(tmux display-message -p -t "$wid" '#{window_width}x#{window_height}')"
+    if [[ "$size" != "${W_W[w]}x${W_H[w]}" ]]; then
+      tmux resize-window -t "$wid" -x "${W_W[w]}" -y "${W_H[w]}"
+      resized+=("$wid")
+    fi
+    pane_ids[p]="$first"
+    pane="$first"
+    for (( k = 1; k < W_COUNT[w]; k++ )); do
+      pane="$(tmux split-window -d -t "$pane" -c "${P_CWD[p + k]}" -P -F '#{pane_id}')"
+      pane_ids[p + k]="$pane"
+      tmux select-layout -t "$wid" tiled >/dev/null   # keep room for the next split
+    done
+    if ! tmux select-layout -t "$wid" "${W_LAYOUT[w]}" >/dev/null 2>&1; then
+      warn "The saved layout of window '${W_NAME[w]}' could not be applied; using a tiled layout."
+      tmux select-layout -t "$wid" tiled >/dev/null
+    fi
+    [[ "${W_ACTIVE[w]}" == true ]] && active_wid="$wid"
+    for (( k = 0; k < W_COUNT[w]; k++ )); do
+      [[ "${P_ACTIVE[p + k]}" == true ]] && tmux select-pane -t "${pane_ids[p + k]}"
+    done
+  done
+  for wid in "${resized[@]}"; do tmux set-option -wu -t "$wid" window-size 2>/dev/null || true; done
+
+  # Launch programs and tag panes so a later `tmx save` knows what they are.
+  for p in "${!P_CWD[@]}"; do
+    if [[ -n "${P_ROLE[p]}" ]]; then
+      tag_pane "${pane_ids[p]}" "${P_ROLE[p]}" "${P_MODE[p]}" "${P_CMD[p]}"
+    fi
+    if [[ -n "${P_CMD[p]}" ]]; then type_in_pane "${pane_ids[p]}" "${P_CMD[p]}"; fi
+  done
+  tag_session "$sid" "$RESTORE_ROOT" "$RESTORE_EDITOR" "$RESTORE_ARGV" "$RESTORE_REPLAY"
+  [[ -n "$active_wid" ]] && tmux select-window -t "$active_wid"
+  return 0
+}
+
+cmd_restore() {
+  parse_name_flag restore --detach "$@"
+  require_tmux; require_jq
+  local name="$ARG_NAME" detach="$ARG_FLAG"
+  local -a replay=(restore "$name")
+  (( detach )) && replay+=(--detach)
+
+  if session_id_of "$name" >/dev/null; then
+    history_record "${replay[@]}"
+    if (( detach )) || [[ "${TMX_NO_ATTACH:-0}" == 1 ]]; then
+      info "Session '$name' is already running; nothing to restore."
+    else
+      info "Session '$name' is already running; attaching to it instead of creating a duplicate."
+      attach_session "$name"
+    fi
+    return 0
+  fi
+
+  # 1. locate and validate the saved configuration
+  local file
+  file="$(session_file "$name")"
+  if [[ ! -f "$file" ]]; then
+    local -a saved=() f n
+    for f in "$SESSIONS_DIR"/*.json; do
+      n="$(jq -r '.name // empty' -- "$f" 2>/dev/null || true)"; [[ -n "$n" ]] && saved+=("$n")
+    done
+    local hint="No sessions have been saved yet."
+    (( ${#saved[@]} )) && hint="Saved sessions: $(printf '%s, ' "${saved[@]}" | sed 's/, $//')"
+    die "No saved configuration for '$name'." "$hint" "Save a running session with: $PROG save <name>"
+  fi
+  jq -e . -- "$file" >/dev/null 2>&1 || die "The saved configuration for '$name' is corrupted (not valid JSON): $file" \
+                                            "Fix the file, or delete it and save the session again."
+  jq -e --arg name "$name" "$JQ_VALIDATE" -- "$file" >/dev/null 2>&1 \
+    || die "The saved configuration for '$name' has an unexpected structure: $file" \
+           "It may come from a newer tmx version or have been edited by hand. Delete it and save the session again."
+
+  # 2. check directories and programs (degrading gracefully), and build the plan
+  RESTORE_ROOT="$(jq -r '.root' -- "$file")"
+  [[ -d "$RESTORE_ROOT" ]] || die "The project directory for '$name' no longer exists: $RESTORE_ROOT" \
+                                  "Recreate it, or change \"root\" in $file"
+  RESTORE_EDITOR="$(jq -r '.editor // empty' -- "$file")"
+  RESTORE_ARGV="$(jq -c '.creation_command.argv // null' -- "$file")"
+  RESTORE_REPLAY="$(jq -c '.creation_command.replay // null' -- "$file")"
+  restore_plan "$file"
+
+  # 3-9. build it; on any failure remove what was created (by session id, never by name)
+  local idfile rc
+  idfile="$(mktemp -- "$STATE_DIR/.restore.XXXXXX")"
+  cleanup_restore() {
+    local created; created="$(cat -- "$idfile" 2>/dev/null || true)"
+    [[ -n "$created" ]] && tmux kill-session -t "$created" 2>/dev/null
+    rm -f -- "$idfile"
+  }
+  trap 'cleanup_restore; exit 130' INT TERM
+  set +e
+  ( set -e; restore_build "$name" "$idfile" )
+  rc=$?
+  set -e
+  trap - INT TERM
+  if (( rc != 0 )); then
+    cleanup_restore
+    die "Restoring '$name' failed, so the partially created session was removed." "Other sessions were not touched."
+  fi
+  rm -f -- "$idfile"
+
+  history_record "${replay[@]}"
+  local panes=${#P_CWD[@]} windows=${#W_NAME[@]}
+  info "Restored '$name' ($(plural "$windows" window), $(plural "$panes" pane))."
+  # 10. attach / switch
+  if (( detach )) || [[ "${TMX_NO_ATTACH:-0}" == 1 ]]; then
+    printf '  %sRunning in the background. Attach with: %s attach %s%s\n' "$C_DIM" "$PROG" "$(sh_quote "$name")" "$C_OFF" >&2
+  else
+    attach_session "$name"
+  fi
+  return 0
+}
+
+# =============================================================== 11. browser ===
 
 cmd_browser() {
-  local which="${1:-brave}"
-  [[ $# -gt 0 ]] && shift
-  local -a candidates flatpaks
+  if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then cmd_help browser; return 0; fi
+  local which="${1:-$CFG_BROWSER}"
+  (( $# )) && shift
+  local -a candidates=() flatpaks=()
   case "$which" in
     brave|brave-browser)
       candidates=(brave-browser brave brave-browser-stable); flatpaks=(com.brave.Browser) ;;
@@ -327,18 +1188,18 @@ cmd_browser() {
     firefox)
       candidates=(firefox); flatpaks=(org.mozilla.firefox) ;;
     *)
-      candidates=("$which"); flatpaks=() ;;
+      candidates=("$which") ;;
   esac
 
   local c
   for c in "${candidates[@]}"; do
-    if command -v "$c" >/dev/null 2>&1; then
+    if have "$c"; then
       setsid -f "$c" "$@" >/dev/null 2>&1 </dev/null
       info "Opened $c"
       return 0
     fi
   done
-  if command -v flatpak >/dev/null 2>&1; then
+  if have flatpak; then
     for c in "${flatpaks[@]}"; do
       if flatpak info "$c" >/dev/null 2>&1; then
         setsid -f flatpak run "$c" "$@" >/dev/null 2>&1 </dev/null
@@ -351,25 +1212,301 @@ cmd_browser() {
       "Supported names: brave, brave-browser, chrome, chromium, firefox (or any command name)"
 }
 
-# ------------------------------------------------------------------- main ---
+# ===================================================== 12. help and dispatch ===
+
+usage_line() {
+  case "$1" in
+    start)        echo "$PROG start [session] <session_name> <root_path> [flags]" ;;
+    make-session) echo "$PROG make-session <project_name> <parent_path> [flags]" ;;
+    browser)      echo "$PROG browser [brave|brave-browser|chrome|chromium|firefox|<command>] [url...]" ;;
+    list)         echo "$PROG list" ;;
+    attach)       echo "$PROG attach <session_name>" ;;
+    kill)         echo "$PROG kill <session_name> [--force]" ;;
+    history)      echo "$PROG history [N] | $PROG history clear [--force]" ;;
+    last)         echo "$PROG last | $PROG last~N" ;;
+    save)         echo "$PROG save <session_name> [--force]" ;;
+    restore)      echo "$PROG restore <session_name> [--detach]" ;;
+    help)         echo "$PROG help [command]" ;;
+  esac
+}
+
+help_flags() {
+  cat <<EOF
+Session flags (start, make-session):
+  --code <dir>      Working directory for every pane. Default: <root_path>.
+                    A relative path is looked up in the current directory, then in <root_path>.
+  --editor          Open the editor ("$EDITOR_CMD .") in the main pane.
+  --dashboard       Three panes: a full-height pane on the left, the right side split top/bottom.
+                    Editor (or a shell) on the left; Claude/Codex fill the right panes, else shells.
+  --claude          Open Claude Code in its own pane.
+  --claude-resume   Same, but runs 'claude --resume' (conversation picker).
+  --codex           Open Codex in its own pane.
+  --codex-resume    Same, but runs 'codex resume' (session picker).
+  Without --dashboard each Claude/Codex flag adds a pane to the right of the main pane.
+  --claude and --claude-resume cannot be combined; neither can --codex and --codex-resume.
+EOF
+}
+
+help_overview() {
+  cat <<EOF
+tmx $TMX_VERSION - tmux session manager
+
+Usage: $PROG <command> [arguments] [flags]
+
+Create sessions:
+  start [session] <name> <root_path>   Create a session rooted at <root_path>; attach if it already runs
+  make-session <project> <parent_path> Create <parent_path>/<project> and start a session in it
+
+Manage sessions:
+  list                                 Show running sessions (alias: ls)
+  attach <name>                        Attach to a session (switches client when inside tmux)
+  kill <name> [--force]                Terminate a session; asks first unless --force
+  save <name> [--force]                Save a running session's windows, panes and programs
+  restore <name> [--detach]            Rebuild a saved session
+
+History:
+  history [N]                          Show all (or the last N) session commands, newest first
+  history clear [--force]              Delete the history; asks first unless --force
+  last                                 Re-run the most recent session command
+  last~N                               Re-run the last N session commands, oldest first
+
+Other:
+  browser [name] [url...]              Open a browser in the background (default: $CFG_BROWSER)
+  help [command]                       Show help; also -h, --help, or '$PROG <command> --help'
+
+$(help_flags)
+
+Examples:
+  $PROG start session atlas ~/work/atlas --editor --dashboard --claude
+  $PROG make-session forge ~/work --editor --codex
+  $PROG save atlas && $PROG kill atlas --force && $PROG restore atlas
+  $PROG last~3
+
+Files:
+  config   $(tilde "$CONFIG_FILE")
+  history  $(tilde "$HISTORY_FILE")
+  saved    $(tilde "$SESSIONS_DIR")/<name>.json
+
+Exit codes: 0 success, 1 failure or cancelled, 2 invalid usage.
+Run '$PROG help <command>' for details and examples.
+EOF
+}
+
+cmd_help() {
+  local topic="${1:-}"
+  case "$topic" in
+    ls) topic=list ;;
+    last~*) topic=last ;;
+    session) topic=start ;;
+  esac
+  case "$topic" in
+    ""|-h|--help) help_overview ;;
+    start) cat <<EOF
+Usage: $(usage_line start)
+
+Create a tmux session named <session_name> whose root is <root_path>, then attach to it
+(or switch to it when you are already inside tmux). The word "session" is optional.
+If a session with that name is already running, tmx attaches to it instead.
+
+Arguments:
+  <session_name>    Required. Must not contain '.' or ':' and must not start with '-'.
+  <root_path>       Required. An existing directory.
+
+$(help_flags)
+
+The editor is "$EDITOR_CMD"; change it with "editor" in $(tilde "$CONFIG_FILE") or the TMX_EDITOR
+environment variable. Programs are typed into each pane's shell, so your shell aliases apply and
+you get the shell back when the program exits.
+
+Successful start commands are saved to history (see '$PROG help history').
+
+Examples:
+  $PROG start session atlas ~/work/atlas
+  $PROG start atlas ~/work/atlas --code src --editor --dashboard --claude --codex
+  $PROG start api "\$HOME/my projects/api" --claude-resume
+EOF
+    ;;
+    make-session) cat <<EOF
+Usage: $(usage_line make-session)
+
+Create a new project directory <parent_path>/<project_name> and start a session for it.
+Accepts every flag that 'start' accepts.
+
+Nothing is created when there is a collision; tmx reports all of them:
+  - <parent_path>/<project_name> already exists (directory or file)
+  - a tmux session named <project_name> is running
+  - a saved configuration named <project_name> exists
+
+Examples:
+  $PROG make-session forge ~/work
+  $PROG make-session forge ~/work --editor --dashboard --claude
+EOF
+    ;;
+    browser) cat <<EOF
+Usage: $(usage_line browser)
+
+Open a browser detached from the terminal. Any extra arguments (such as URLs) are passed on.
+Default: "$CFG_BROWSER" (set "default_browser" in $(tilde "$CONFIG_FILE")).
+
+  brave, brave-browser   brave-browser, brave, or the com.brave.Browser flatpak
+  chrome                 google-chrome-stable, google-chrome, or the com.google.Chrome flatpak
+  chromium, firefox      the native package or its flatpak
+  anything else          run as a command
+
+Examples:
+  $PROG browser
+  $PROG browser chrome https://github.com
+EOF
+    ;;
+    list) cat <<EOF
+Usage: $(usage_line list)
+
+Show running tmux sessions in a table: name, project root, window count, pane count,
+status (attached/detached; '*' marks the session you are in) and whether a saved
+configuration exists. Saved sessions that are not running are listed underneath.
+EOF
+    ;;
+    attach) cat <<EOF
+Usage: $(usage_line attach)
+
+Attach to a running session. Inside tmux this switches your client to it ('switch-client'),
+so sessions are never nested. Windows, panes, layouts and running programs are untouched.
+
+Example:
+  $PROG attach atlas
+EOF
+    ;;
+    kill) cat <<EOF
+Usage: $(usage_line kill)
+
+Terminate one session, including its windows, panes and the programs running in them.
+tmx asks for confirmation first; --force skips the question. Only the named session is
+killed (matched exactly). The project directory, saved configuration and history are kept.
+
+Examples:
+  $PROG kill atlas
+  $PROG kill atlas --force
+EOF
+    ;;
+    history) cat <<EOF
+Usage: $PROG history            show every recorded command, newest first
+       $PROG history <N>        show the N most recent commands
+       $PROG history clear      delete the history (asks first; --force skips the question)
+
+History records session commands that succeeded: start, make-session and restore. Each
+entry has an index (1 = newest), a timestamp and the command exactly as typed. Replaying
+(last), viewing and clearing are never recorded, and repeating the previous command does
+not add a duplicate. Oldest entries are dropped past "history_limit" ($CFG_HISTORY_LIMIT) in the config.
+
+Stored in $(tilde "$HISTORY_FILE") (one JSON object per line).
+
+See also: $PROG help last
+EOF
+    ;;
+    last) cat <<EOF
+Usage: $PROG last              re-run the most recent session command
+       $PROG last~N            re-run the N most recent session commands, oldest first
+
+Commands are replayed from their recorded argument list (paths are stored as absolute,
+so replay works from any directory; spaces and quotes are preserved). With last~N every
+session is created in the background and you are attached to the last one at the end.
+Replays are not added to history. If one replay fails, the others still run, and tmx
+exits with status 1.
+
+Examples:
+  $PROG last
+  $PROG last~3
+EOF
+    ;;
+    save) cat <<EOF
+Usage: $(usage_line save)
+
+Save a running session's workspace to $(tilde "$SESSIONS_DIR")/<name>.json:
+  - session name, project root, the command that created it (if tmx created it)
+  - every window: name, layout (pane positions and sizes), and which one is selected
+  - every pane: working directory, position, size, and which one is selected
+  - the editor, Claude Code and Codex panes (including resume mode)
+  - Claude Code / Codex conversation ids, when they can be detected
+  - other programs, relaunched on restore only if listed in "restorable_commands" in the
+    config; anything else comes back as a shell in the same directory
+  - creation and last-modified timestamps
+
+This saves configuration, not process state: unsaved editor buffers, scrollback and
+in-memory program state are not preserved.
+If a saved configuration exists, tmx asks before overwriting it; --force skips the question.
+
+Examples:
+  $PROG save atlas
+  $PROG save atlas --force
+EOF
+    ;;
+    restore) cat <<EOF
+Usage: $(usage_line restore)
+
+Rebuild a saved session: windows, panes, layouts, working directories, the selected
+window and pane, and the programs that were configured. Then attach (or switch) to it.
+
+  --detach      Rebuild it in the background without attaching.
+
+Claude Code and Codex panes resume the saved conversation ('claude --resume <id>',
+'codex resume <id>') when its id was saved and the conversation still exists on disk.
+Otherwise they open as they were configured: a new conversation, or the picker for
+--claude-resume / --codex-resume panes.
+
+If the session is already running, tmx attaches to it instead of creating a duplicate.
+Missing pane directories fall back to the project root, and missing programs fall back to
+a shell (with a warning). If building fails half way, the partial session is removed.
+
+Examples:
+  $PROG restore atlas
+  $PROG restore atlas --detach
+EOF
+    ;;
+    help) cat <<EOF
+Usage: $(usage_line help)
+
+Show the overview, or detailed help for one command. Same as '$PROG <command> --help'.
+Commands: start make-session browser list attach kill history last save restore help
+EOF
+    ;;
+    *) usage_error "No help for unknown command '$topic'." "Run '$PROG help' to see all commands." ;;
+  esac
+}
 
 main() {
-  (($#)) || { usage; exit 1; }
+  ORIG_ARGV=("$@")
+  if (( $# == 0 )); then help_overview >&2; exit "$EXIT_USAGE"; fi
   local cmd="$1"; shift
   case "$cmd" in
+    help|-h|--help) cmd_help "$@"; return ;;
+    --version|version) printf '%s %s\n' "$PROG" "$TMX_VERSION"; return ;;
+  esac
+  case "${1:-}" in -h|--help) cmd_help "$cmd"; return ;; esac   # tmx <command> --help
+
+  storage_init
+  load_config
+  case "$cmd" in
     start)
-      # Accept both 'tmx start <name> ...' and 'tmx start session <name> ...'
-      if [[ "${1:-}" == session && $# -ge 3 && "${3:-}" != --* ]]; then shift; fi
+      # Accept both 'tmx start <name> <root>' and 'tmx start session <name> <root>'.
+      if [[ "${1:-}" == session && $# -ge 3 && "${3:-}" != -* ]]; then shift; fi
       cmd_start "$@" ;;
-    make-session)  cmd_make_session "$@" ;;
+    make-session) cmd_make_session "$@" ;;
+    list|ls)      cmd_list "$@" ;;
+    attach)       cmd_attach "$@" ;;
+    kill)         cmd_kill "$@" ;;
+    save)         cmd_save "$@" ;;
+    restore)      cmd_restore "$@" ;;
+    history)      cmd_history "$@" ;;
     last)
-      if (($#)); then cmd_last "${1#\~}"; else cmd_last 1; fi ;;
-    last~*)        cmd_last "${cmd#last~}" ;;
-    history)       cmd_history ;;
-    ls|list)       require tmux; tmux list-sessions 2>/dev/null || info "No tmux sessions running." ;;
-    browser)       cmd_browser "$@" ;;
-    -h|--help|help) usage ;;
-    *) die "Unknown command '$cmd'." "Run '$PROG --help' for usage." ;;
+      case "${1:-}" in -h|--help) cmd_help last; return ;; esac
+      (( $# <= 1 )) || usage_error "Unexpected argument '$2'." "Usage: $(usage_line last)"
+      local n="${1:-1}"
+      cmd_last "${n#\~}" ;;
+    last~*)
+      (( $# == 0 )) || usage_error "Unexpected argument '$1'." "Usage: $(usage_line last)"
+      cmd_last "${cmd#last~}" ;;
+    browser)      cmd_browser "$@" ;;
+    *) usage_error "Unknown command '$cmd'." "Run '$PROG help' to see all commands." ;;
   esac
 }
 
